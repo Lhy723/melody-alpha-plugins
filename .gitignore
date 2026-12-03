@@ -1,0 +1,13 @@
+# 本地快照 / 会话状态
+.alma-snapshots
+
+# Python
+__pycache__/
+*.py[cod]
+
+# 打包产物（通过 GitHub Releases 分发，不入库）
+dist/
+*.zip
+
+# macOS
+.DS_Store

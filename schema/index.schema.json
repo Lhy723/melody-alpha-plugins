@@ -1,0 +1,265 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/Lhy723/melody-alpha-plugins/main/schema/index.schema.json",
+  "title": "Melody Alpha 插件市场索引",
+  "description": "index.json 的协议契约，与 melody-alpha 宿主 MarketplaceIndex / MarketplaceEntry / PermissionSpec 结构对齐。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "updated_at",
+    "plugins"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1,
+      "description": "索引协议版本。宿主当前只接受 1，更高的版本会被明确拒绝。"
+    },
+    "updated_at": {
+      "type": "string",
+      "format": "date-time",
+      "maxLength": 40,
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\\.[0-9]{1,6})?(?:Z|\\+00:00)$",
+      "description": "索引最后更新时间，ISO-8601 UTC，必须以 Z 或 +00:00 结尾。"
+    },
+    "plugins": {
+      "type": "array",
+      "default": [],
+      "description": "全部上架插件。初始化时保持空数组，宿主拉取后立即解析通过。",
+      "items": {
+        "$ref": "#/$defs/entry"
+      }
+    }
+  },
+  "$defs": {
+    "semver": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?:-((?:0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\\+([0-9a-zA-Z-]+(?:\\.[0-9a-zA-Z-]+)*))?$",
+      "description": "语义化版本号，如 0.1.0 / 1.2.3-beta.1。"
+    },
+    "semver_loose": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?:\\.(0|[1-9][0-9]*))?(?:-((?:0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\\+([0-9a-zA-Z-]+(?:\\.[0-9a-zA-Z-]+)*))?$",
+      "description": "最低宿主版本，允许两段或三段数字，如 0.1 / 0.1.0。"
+    },
+    "permissions": {
+      "type": "object",
+      "additionalProperties": false,
+      "default": {},
+      "description": "权限声明，严格对应宿主 PermissionSpec；缺省字段等价于 false / 空数组。",
+      "properties": {
+        "fs_read": {
+          "type": "boolean",
+          "default": false,
+          "description": "允许读取用户授权目录内的文件。"
+        },
+        "fs_write": {
+          "type": "boolean",
+          "default": false,
+          "description": "允许写入用户授权目录内的文件。"
+        },
+        "http_domains": {
+          "type": "array",
+          "maxItems": 64,
+          "uniqueItems": true,
+          "default": [],
+          "description": "允许访问的 HTTP 域名白名单，如 example.com、*.example.com、127.0.0.1:8080。",
+          "items": {
+            "type": "string",
+            "maxLength": 253,
+            "pattern": "^(?:\\*\\.)?[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*(?::[0-9]{1,5})?$"
+          }
+        },
+        "kv": {
+          "type": "boolean",
+          "default": false,
+          "description": "允许使用宿主提供的键值存储。"
+        },
+        "notifications": {
+          "type": "boolean",
+          "default": false,
+          "description": "允许发送系统通知。"
+        },
+        "process_exec": {
+          "type": "boolean",
+          "default": false,
+          "description": "允许执行受控子进程。"
+        },
+        "bus_invoke": {
+          "type": "array",
+          "maxItems": 64,
+          "uniqueItems": true,
+          "default": [],
+          "description": "允许通过能力总线调用的目标白名单，如 melody.notes、melody.notes::notes.search、melody.notes::*、*。",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "not": {
+              "pattern": "\\.\\."
+            },
+            "pattern": "^(?:\\*|[a-z0-9][a-z0-9.-]{1,62}[a-z0-9])(?:::(?:\\*|[a-z0-9_](?:[a-z0-9_-]*[a-z0-9_])?(?:\\.[a-z0-9_](?:[a-z0-9_-]*[a-z0-9_])?)*))?$"
+          }
+        }
+      }
+    },
+    "entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "name",
+        "version",
+        "author",
+        "description",
+        "icon",
+        "category"
+      ],
+      "description": "市场里的一个插件条目，纯数据，不包含任何可执行内容。",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 64,
+          "allOf": [
+            {
+              "pattern": "^[a-z0-9][a-z0-9.-]*[a-z0-9]$"
+            },
+            {
+              "not": {
+                "pattern": "\\.\\."
+              }
+            }
+          ],
+          "description": "插件唯一 id，与包内 plugin.toml 的 id 完全一致，且全索引唯一。"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "\\S",
+          "not": {
+            "pattern": "[\\r\\n]"
+          },
+          "description": "插件展示名，不能是空白或包含换行。"
+        },
+        "version": {
+          "$ref": "#/$defs/semver",
+          "description": "最新版本，语义化版本号。"
+        },
+        "author": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "\\S",
+          "not": {
+            "pattern": "[\\r\\n]"
+          },
+          "description": "作者名或 GitHub 用户名，不能是空白或包含换行。"
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "pattern": "\\S",
+          "not": {
+            "pattern": "[\\r\\n]"
+          },
+          "description": "一句话简介，不能是空白或包含换行。"
+        },
+        "icon": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-z0-9][a-z0-9-]*$",
+          "description": "语义图标名，如 book-open / sparkles / puzzle / code / terminal。"
+        },
+        "category": {
+          "type": "string",
+          "enum": [
+            "knowledge",
+            "productivity",
+            "assistant",
+            "developer"
+          ],
+          "description": "分类，四选一。"
+        },
+        "tags": {
+          "type": "array",
+          "maxItems": 32,
+          "uniqueItems": true,
+          "default": [],
+          "description": "检索标签。",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 32,
+            "pattern": "\\S"
+          }
+        },
+        "permissions": {
+          "$ref": "#/$defs/permissions"
+        },
+        "homepage": {
+          "type": "string",
+          "maxLength": 2048,
+          "default": "",
+          "anyOf": [
+            {
+              "const": ""
+            },
+            {
+              "pattern": "^https://[^\\s]+$"
+            }
+          ],
+          "description": "项目主页，可空；非空必须是 https:// 地址。"
+        },
+        "download_url": {
+          "type": "string",
+          "maxLength": 2048,
+          "default": "",
+          "anyOf": [
+            {
+              "const": ""
+            },
+            {
+              "pattern": "^https://[^\\s]+\\.zip$"
+            }
+          ],
+          "description": "GitHub Release .zip 下载地址，可空；非空必须是 https:// 且以 .zip 结尾。"
+        },
+        "sha256": {
+          "type": "string",
+          "maxLength": 64,
+          "default": "",
+          "anyOf": [
+            {
+              "const": ""
+            },
+            {
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          ],
+          "description": "安装包 SHA-256，64 位小写十六进制；download_url 非空时强烈建议填写。"
+        },
+        "min_host_version": {
+          "type": "string",
+          "maxLength": 64,
+          "default": "",
+          "anyOf": [
+            {
+              "const": ""
+            },
+            {
+              "$ref": "#/$defs/semver_loose"
+            }
+          ],
+          "description": "最低宿主版本，可空，如 0.1.0。"
+        }
+      }
+    }
+  }
+}

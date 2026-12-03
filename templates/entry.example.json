@@ -1,0 +1,26 @@
+{
+  "id": "melody.example",
+  "name": "示例插件",
+  "version": "0.1.0",
+  "author": "your-github-name",
+  "description": "一句话说明这个插件解决什么问题。",
+  "icon": "sparkles",
+  "category": "productivity",
+  "tags": [
+    "示例",
+    "template"
+  ],
+  "permissions": {
+    "fs_read": false,
+    "fs_write": false,
+    "http_domains": [],
+    "kv": false,
+    "notifications": false,
+    "process_exec": false,
+    "bus_invoke": []
+  },
+  "homepage": "https://github.com/Lhy723/melody-alpha-plugins",
+  "download_url": "",
+  "sha256": "",
+  "min_host_version": "0.1.0"
+}

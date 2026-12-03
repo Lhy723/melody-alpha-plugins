@@ -1,0 +1,29 @@
+name: validate-index
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: 校验 index.json
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+
+      - name: 安装 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 校验索引与条目模板
+        run: python3 scripts/validate_index.py
+
+      - name: 检查脚本语法
+        run: python3 -m py_compile scripts/validate_index.py scripts/pack_plugin.py
