@@ -44,8 +44,8 @@ jobs:
       - name: 拉取 base 分支
         if: always() && github.event_name == 'pull_request'
         run: >-
-          git fetch --no-tags origin
-          "${{ github.base_ref }}:refs/remotes/origin/${{ github.base_ref }}"
+          git fetch --no-tags --no-prune origin
+          "refs/heads/${{ github.base_ref }}:refs/remotes/origin/${{ github.base_ref }}"
 
       - name: 审查 PR 变更插件包
         if: always() && github.event_name == 'pull_request'
