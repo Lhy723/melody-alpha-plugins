@@ -1,17 +1,22 @@
-name: validate-index
+name: validate
 
 on:
+  pull_request:
+    branches:
+      - main
   push:
     branches:
       - main
-  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
+  pull-requests: write
+  issues: write
 
 jobs:
   validate:
-    name: 校验 index.json
+    name: validate
     runs-on: ubuntu-latest
     steps:
       - name: 检出仓库
@@ -26,4 +31,88 @@ jobs:
         run: python3 scripts/validate_index.py
 
       - name: 检查脚本语法
-        run: python3 -m py_compile scripts/validate_index.py scripts/pack_plugin.py
+        run: >-
+          python3 -m py_compile
+          scripts/validate_index.py
+          scripts/pack_plugin.py
+          scripts/verify_pr_packages.py
+          tests/test_verify_pr_packages.py
+
+      - name: 运行验包脚本单测
+        run: python3 -m unittest discover -s tests -v
+
+      - name: 拉取 base 分支
+        if: always() && github.event_name == 'pull_request'
+        run: >-
+          git fetch --no-tags origin
+          "${{ github.base_ref }}:refs/remotes/origin/${{ github.base_ref }}"
+
+      - name: 审查 PR 变更插件包
+        if: always() && github.event_name == 'pull_request'
+        run: >-
+          python3 scripts/verify_pr_packages.py
+          --base "origin/${{ github.base_ref }}"
+          --report-file pr-review-report.md
+
+      - name: 全量巡检插件包
+        if: always() && github.event_name != 'pull_request'
+        run: >-
+          python3 scripts/verify_pr_packages.py
+          --all
+          --report-file pr-review-report.md
+
+      - name: 写入 Step Summary
+        if: always()
+        run: |
+          if [ -f pr-review-report.md ]; then
+            cat pr-review-report.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "未生成 pr-review-report.md（前置步骤失败）。" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: 创建或更新 PR 审查评论
+        if: always() && github.event_name == 'pull_request'
+        continue-on-error: true
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const marker = '<!-- melody-plugin-review -->';
+            const reportPath = 'pr-review-report.md';
+            const report = fs.existsSync(reportPath)
+              ? fs.readFileSync(reportPath, 'utf8')
+              : '审查报告未生成（前置步骤失败），请查看 Actions 日志。';
+
+            let body = `${marker}\n${report}`;
+            const limit = 60000;
+            if (body.length > limit) {
+              body = body.slice(0, limit) + '\n\n…（报告过长，完整内容见 Actions Summary）';
+            }
+
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner,
+              repo,
+              issue_number,
+              per_page: 100,
+            });
+            const existing = comments.find(
+              (comment) => comment.body && comment.body.includes(marker),
+            );
+
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner,
+                repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number,
+                body,
+              });
+            }

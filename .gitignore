@@ -9,5 +9,8 @@ __pycache__/
 dist/
 *.zip
 
+# CI 生成的 PR 审查报告
+pr-review-report.md
+
 # macOS
 .DS_Store

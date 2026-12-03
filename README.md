@@ -142,13 +142,14 @@ https://github.com/<owner>/<repo>/releases/download/v0.1.0/melody.notes-0.1.0.zi
 1. 把打包脚本输出的条目追加到 `index.json` 的 `plugins` 数组。
 2. 把 `download_url` 换成上一步的 Release 直链，确认 `sha256` 与 zip 一致。
 3. 更新 `updated_at`（ISO-8601 UTC，如 `2026-12-03T00:00:00Z`）。
-4. 本地跑一遍校验：
+4. 本地跑一遍校验（第二层验包需要能访问 Release 下载地址）：
 
    ```bash
    python3 scripts/validate_index.py
+   python3 scripts/verify_pr_packages.py --base origin/main --report-file pr-review-report.md
    ```
 
-5. 提交 PR。GitHub Actions 会自动校验 `index.json` 与 `templates/entry.example.json`；校验不通过不会合并。
+5. 提交 PR。GitHub Actions 会先校验索引结构，再下载本次新增或修改的安装包，核对 SHA-256、ZIP 安全闸门、权限一致性与 WASM 入口；报告会写入 Actions Summary 并评论到 PR。校验不通过不会合并。
 
 `index.json` 的完整结构：
 
@@ -237,6 +238,8 @@ https://github.com/<owner>/<repo>/releases/download/v0.1.0/melody.notes-0.1.0.zi
 
 ## 四、本地校验与 CI
 
+### 4.1 静态索引校验
+
 ```bash
 # 校验 index.json、模板与 schema 自检
 python3 scripts/validate_index.py
@@ -245,11 +248,66 @@ python3 scripts/validate_index.py
 python3 scripts/validate_index.py index.json templates/entry.example.json
 ```
 
-校验失败会以非零码退出，并输出中文错误（含具体字段路径）。CI 在 `push` 到 `main` 与所有 `pull_request` 时运行同一脚本，另外用 `py_compile` 检查两个脚本的语法。
+校验失败会以非零码退出，并输出中文错误（含具体字段路径）。`schema/index.schema.json` 是 Draft 2020-12 标准 JSON Schema，可用任意兼容校验器做编辑器补全或二次校验；仓库脚本本身不依赖任何第三方库。
 
-`schema/index.schema.json` 是 Draft 2020-12 标准 JSON Schema，可用任意兼容校验器做编辑器补全或二次校验；仓库脚本本身不依赖任何第三方库。
+### 4.2 安装包深度体检
 
-## 五、协议兼容
+`scripts/verify_pr_packages.py` 是第二层 CI 防线，会真正下载 `.zip` 并复刻宿主安全闸门：
+
+```bash
+# PR 模式：只审查相对 origin/main 新增或修改的条目
+python3 scripts/verify_pr_packages.py --base origin/main --report-file pr-review-report.md
+
+# 全量巡检：审查当前 index.json 的全部条目
+python3 scripts/verify_pr_packages.py --all --report-file pr-review-report.md
+
+# 本地测试：放行 file:// 与 http://127.0.0.1
+python3 scripts/verify_pr_packages.py --all --allow-local-url
+```
+
+检查内容：
+
+- **版本只能前进**：同 `id` 的新版本必须严格大于旧版本；`download_url` / `sha256` 变化时必须提升 `version`，禁止同版本静默换包；
+- **下载与摘要**：`https://` 流式下载，30 秒超时、≤ 32 MiB；实际 SHA-256 与 `index.json` 大小写不敏感比对；
+- **ZIP 安全**：条目数 ≤ 64、声明与实际解压总字节均 ≤ 64 MiB；拒绝绝对路径、`.` / `..`、空段、`\`、`:`、NUL、末尾空格、超 255 字节路径段、重复路径、符号链接与设备文件；
+- **包结构**：兼容扁平包与单层 `<id>/` 目录包，禁止夹带 `settings.json`；
+- **权限一致性**：`plugin.toml` 的 `id` / `version` 必须与索引一致，7 项权限（缺省按 `false` / `[]`）必须与索引完全一致，防止索引隐藏真实权限；
+- **入口**：`manifest.entry`（缺省 `plugin.wasm`）必须存在、非空、≤ 64 MiB，且前 4 字节为 WASM 魔数 `\x00asm`。
+
+无论通过还是失败，都会生成中文 Markdown 报告，列出每个插件的版本变化、包体积、SHA-256、权限清单与失败原因，并高亮 `fs_write` / `process_exec` / `http_domains` 等高危权限。
+
+### 4.3 运行测试
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+## 五、PR 自动审查机制
+
+`.github/workflows/validate.yml` 在以下场景运行：
+
+| 事件 | 行为 |
+| --- | --- |
+| `pull_request`（目标 `main`） | 先跑 `validate_index.py`，再 `git fetch` base 分支，执行 `verify_pr_packages.py --base origin/<base>`，只审查新增或修改的条目 |
+| `push`（`main`） | 执行 `verify_pr_packages.py --all`，全量巡检 |
+| `workflow_dispatch` | 同全量巡检 |
+
+报告输出：
+
+- 始终写入 Actions 的 Step Summary，外部 fork PR 也能看到完整报告；
+- `pull_request` 事件下，用固定隐藏标记 `<!-- melody-plugin-review -->` 创建或更新唯一一条 PR 评论；fork PR 的 token 只读时该步骤会失败但不影响整体结果（`continue-on-error: true`），报告仍在 Step Summary 中。
+
+### 建议开启 Branch Protection
+
+仓库维护者建议在 GitHub `Settings → Branches → main` 开启保护：
+
+- **Require status checks to pass**：选择 `validate`（本 workflow）；
+- **Require approvals**：至少 1 个，并指定 Owner（或 Code Owners）审批；
+- 可选：Require conversation resolution、Dismiss stale approvals。
+
+这样 PR 必须同时通过静态索引校验、安装包深度体检、单元测试与 Owner 审批后才能合并。
+
+## 六、协议兼容
 
 - 宿主当前支持 `schema_version = 1`；更高的版本会拒绝解析，缺省则按当前版本处理。
 - 索引是不可信输入：宿主会丢弃 `id` 非法的条目，并按 `id` 去重（保留首个）。
