@@ -1,0 +1,200 @@
+name: sync-releases
+
+on:
+  schedule:
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      plugin_id:
+        description: 只同步指定插件 id（留空则全量巡检）
+        required: false
+        type: string
+  repository_dispatch:
+    types: [plugin-released]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: sync-releases
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: sync
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.SYNC_BOT_TOKEN || github.token }}
+      GITHUB_TOKEN: ${{ secrets.SYNC_BOT_TOKEN || github.token }}
+      SYNC_BOT_TOKEN: ${{ secrets.SYNC_BOT_TOKEN }}
+      PLUGIN_ID: ${{ github.event.inputs.plugin_id || github.event.client_payload.plugin_id || '' }}
+    steps:
+      - name: 检出 main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          token: ${{ secrets.SYNC_BOT_TOKEN || github.token }}
+          fetch-depth: 0
+
+      - name: 安装 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 校验索引
+        run: python3 scripts/validate_index.py
+
+      - name: 运行测试
+        run: python3 -m unittest discover -s tests -v
+
+      - name: 巡检并写回安全更新
+        id: sync
+        run: |
+          args=(
+            --apply-safe
+            --output-json sync-result.json
+            --summary-file sync-summary.md
+          )
+          if [ -n "$PLUGIN_ID" ]; then
+            args+=(--plugin-id "$PLUGIN_ID")
+          fi
+          python3 scripts/sync_releases.py "${args[@]}"
+
+      - name: 提交安全更新
+        id: safe_commit
+        if: success()
+        run: |
+          if git diff --quiet -- index.json; then
+            echo "没有安全更新需要提交"
+            echo "pushed=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          count=$(jq '.applied | length' sync-result.json)
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add index.json
+          git commit -m "Bot：同步 ${count} 个插件到最新版本（权限未变化）"
+
+          # 有绕过规则集的 token 就直推 main；否则（或直推失败）走固定分支 PR。
+          if [ -n "$SYNC_BOT_TOKEN" ] && git push origin HEAD:main; then
+            echo "pushed=main" >> "$GITHUB_OUTPUT"
+          else
+            git switch -C bot/sync-safe-updates
+            git push --force origin HEAD:refs/heads/bot/sync-safe-updates
+            echo "pushed=branch" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 创建或更新安全更新 PR
+        if: success() && steps.safe_commit.outputs.pushed == 'branch'
+        run: |
+          jq -r 'if .safe_pr_body == "" then "自动同步：权限未变化，已通过安全体检。" else .safe_pr_body end' \
+            sync-result.json > safe-pr-body.md
+          title="自动同步：权限未变化，已通过安全体检"
+          number=$(gh pr list \
+            --head bot/sync-safe-updates \
+            --base main \
+            --state open \
+            --json number \
+            --jq '.[0].number // empty')
+          if [ -z "$number" ]; then
+            gh pr create \
+              --head bot/sync-safe-updates \
+              --base main \
+              --title "$title" \
+              --body-file safe-pr-body.md
+          else
+            gh pr edit "$number" \
+              --title "$title" \
+              --body-file safe-pr-body.md
+          fi
+
+      - name: 创建或更新提权审批 PR
+        if: always() && hashFiles('sync-result.json') != ''
+        run: |
+          ids=$(jq -r '.permission_review_updates[].id' sync-result.json)
+          if [ -z "$ids" ]; then
+            echo "没有权限扩大的更新"
+            exit 0
+          fi
+
+          # 如果安全更新已直推 main，先刷新 origin/main，保证提权分支基于最新主分支。
+          git fetch --no-tags --no-prune origin main:refs/remotes/origin/main || true
+          # 清理可能残留的未提交索引改动，确保提权分支从干净 main 开始。
+          git checkout -- index.json 2>/dev/null || true
+
+          for id in $ids; do
+            branch="bot/sync-perm-$id"
+            git switch -C "$branch" origin/main
+
+            args=(
+              --plugin-id "$id"
+              --apply-plugin "$id"
+              --output-json "perm-$id.json"
+              --summary-file "perm-$id.md"
+            )
+            if ! python3 scripts/sync_releases.py "${args[@]}"; then
+              echo "::warning::$id 的提权复检失败，详见 perm-$id.json"
+              continue
+            fi
+
+            if git diff --quiet -- index.json; then
+              echo "$id 没有可写回的更新"
+              continue
+            fi
+
+            git add index.json
+            git commit -m "Bot：同步 $id 到最新版本（权限变更待审批）"
+            git push --force origin "HEAD:refs/heads/$branch"
+
+            review_count=$(jq '.permission_review_updates | length' "perm-$id.json")
+            if [ "$review_count" -gt 0 ]; then
+              title="插件更新待审批：$id（权限有扩大）"
+              jq -r '.permission_review_updates[0].pr_body' "perm-$id.json" > "perm-$id-body.md"
+            else
+              title="自动同步：$id（权限未扩大）"
+              jq -r '.safe_pr_body' "perm-$id.json" > "perm-$id-body.md"
+            fi
+            number=$(gh pr list \
+              --head "$branch" \
+              --base main \
+              --state open \
+              --json number \
+              --jq '.[0].number // empty')
+            if [ -z "$number" ]; then
+              gh pr create \
+                --head "$branch" \
+                --base main \
+                --title "$title" \
+                --body-file "perm-$id-body.md"
+            else
+              gh pr edit "$number" \
+                --title "$title" \
+                --body-file "perm-$id-body.md"
+            fi
+          done
+
+      - name: 写入 Step Summary
+        if: always()
+        run: |
+          if [ -f sync-summary.md ]; then
+            cat sync-summary.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "未生成 sync-summary.md（前置步骤失败）。" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -f sync-result.json ]; then
+            errors=$(jq '.errors | length' sync-result.json 2>/dev/null || echo 0)
+            if [ "$errors" -gt 0 ]; then
+              echo "::warning::本次巡检有 $errors 个插件错误，详见 Step Summary。"
+            fi
+          fi
+
+      - name: 检查巡检错误
+        if: always() && hashFiles('sync-result.json') != ''
+        run: |
+          errors=$(jq '.errors | length' sync-result.json 2>/dev/null || echo 0)
+          if [ "$errors" -gt 0 ]; then
+            echo "::error::本次巡检有 $errors 个插件错误，详见 Step Summary。"
+            exit 1
+          fi

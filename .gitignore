@@ -12,5 +12,12 @@ dist/
 # CI 生成的 PR 审查报告
 pr-review-report.md
 
+# 自动同步机器人的本地输出
+sync-result.json
+sync-summary.md
+safe-pr-body.md
+perm-*.json
+perm-*.md
+
 # macOS
 .DS_Store

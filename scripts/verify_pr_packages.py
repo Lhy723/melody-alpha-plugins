@@ -633,8 +633,15 @@ def inspect_package(
     path: Path,
     entry: dict[str, Any],
     index_permissions: dict[str, Any] | None = None,
+    *,
+    check_permissions: bool = True,
 ) -> PackageFacts:
-    """执行 ZIP 安全闸门、清单一致性与 WASM 入口检查。"""
+    """执行 ZIP 安全闸门、清单一致性与 WASM 入口检查。
+
+    ``check_permissions=False`` 时只解析 ``plugin.toml`` 的权限并原样返回，
+    不做「索引 vs 清单」比对；Release 自动同步用它先拿到新包真实权限，再
+    由同步脚本做新旧权限 diff。
+    """
     plugin_id = entry.get("id")
     if not isinstance(plugin_id, str) or not plugin_id:
         raise VerificationError("索引条目缺少合法的 id")
@@ -779,11 +786,14 @@ def inspect_package(
         manifest_permissions = normalize_permissions(
             manifest.get("permissions", {}), "plugin.toml"
         )
-        if index_permissions is None:
-            index_permissions = normalize_permissions(
-                entry.get("permissions", {}), "index.json"
-            )
-        compare_permissions(index_permissions, manifest_permissions)
+        if check_permissions:
+            if index_permissions is None:
+                index_permissions = normalize_permissions(
+                    entry.get("permissions", {}), "index.json"
+                )
+            compare_permissions(index_permissions, manifest_permissions)
+        else:
+            index_permissions = manifest_permissions
 
         return PackageFacts(
             permissions=index_permissions,
