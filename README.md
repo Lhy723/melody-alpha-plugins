@@ -151,6 +151,8 @@ https://github.com/<owner>/<repo>/releases/download/v0.1.0/melody.notes-0.1.0.zi
 
 5. 提交 PR。GitHub Actions 会先校验索引结构，再下载本次新增或修改的安装包，核对 SHA-256、ZIP 安全闸门、权限一致性与 WASM 入口；报告会写入 Actions Summary 并评论到 PR。校验不通过不会合并。
 
+> 首次上架仍需按本节提 PR。之后插件仓库发布新 Release 时，由第六节的自动同步机器人更新 `index.json`，作者不需要每次手动改版本。
+
 `index.json` 的完整结构：
 
 ```json
@@ -307,7 +309,68 @@ python3 -m unittest discover -s tests -v
 
 这样 PR 必须同时通过静态索引校验、安装包深度体检、单元测试与 Owner 审批后才能合并。
 
-## 六、协议兼容
+## 六、插件版本自动同步
+
+首次上架走人工 PR；后续发版由 `.github/workflows/sync-releases.yml` 自动巡检：
+
+| 触发 | 方式 |
+| --- | --- |
+| `schedule` | 每 6 小时（`0 */6 * * *`） |
+| `workflow_dispatch` | Actions 页面手动触发，可填 `plugin_id` 只同步单个插件 |
+| `repository_dispatch` | 监听 `plugin-released`，可带 `client_payload.plugin_id` 即时触发 |
+
+机器人流程：
+
+1. 从条目的 `homepage`（或 `download_url`）解析 GitHub `<owner>/<repo>`，非 GitHub 仓库跳过并记录原因；
+2. `GET /repos/<owner>/<repo>/releases/latest`，自动忽略 draft / prerelease；存在 `GITHUB_TOKEN` 时附带 `Authorization: Bearer` 避免匿名限流；
+3. 去掉 `tag_name` 的 `v` 前缀，按语义化版本与当前 `version` 比较，只有严格更高才继续；
+4. 优先匹配 `<id>-<version>.zip`，否则取唯一的 `.zip` 资产；下载后复用 `verify_pr_packages.py` 的 32 MiB / 30 秒 / 64 条目 / 64 MiB / Zip-Slip / 符号链接 / `settings.json` / WASM 魔数 / 清单校验；
+5. 用 `tomllib` 解析包内 `plugin.toml`，比较新旧 7 项权限：
+   - 权限不变或收窄 → `safe_updates`；
+   - 任意布尔权限 `false → true`，或 `http_domains` / `bus_invoke` 新增条目 → `permission_review_updates`；
+6. 输出结构化 JSON 与 Markdown 报告；写回时先用 `scripts/validate_index.py` 校验临时文件，通过后再原子替换 `index.json`。
+
+### 分流规则
+
+| 类型 | 行为 |
+| --- | --- |
+| 安全更新（权限未扩大） | 配置了 `SYNC_BOT_TOKEN`（具备规则集绕过权限）时直推 `main`；否则创建或更新固定分支 `bot/sync-safe-updates` 的 PR，标题注明「权限未变化，已通过安全体检」 |
+| 提权更新（权限扩大） | **任何情况下都禁止直推 `main`**；每个插件创建或更新独立分支 `bot/sync-perm-<id>` 的 PR，正文用表格列出旧权限 vs 新权限并高亮新增高危权限，等待仓库 Owner 人工 Approve |
+| 单插件失败 | 只写入 `errors` 报告，不阻断同批次其他插件 |
+
+注入 `SYNC_BOT_TOKEN` 后可以实现「作者发 Release，维护者零操作」的安全更新；没有 token 时默认 `GITHUB_TOKEN` 受 `protect-main` ruleset 限制，会走 PR 流程，不会硬推失败。
+
+### 配置 SYNC_BOT_TOKEN（可选）
+
+1. 使用对仓库有 **规则集绕过权限** 的账号（Owner/Admin）创建 fine-grained PAT，授予：
+   - **Contents**：Read and write
+   - **Pull requests**：Read and write
+2. 在本仓库 `Settings → Secrets and variables → Actions` 新建 secret `SYNC_BOT_TOKEN`。
+3. 有 token：安全更新直推 `main`；提权更新仍然只开 PR。
+4. 没有 token：安全更新与提权更新都走 PR，`main` 仍受 `validate` + 1 个 Owner Approve 保护。
+
+> PAT 只放在 Actions secret 中，不要写进脚本、README 或日志。提权 PR 永远不会被机器人自动合并。
+
+### 本地预览与手动同步
+
+```bash
+# 只巡检，不写 index.json
+python3 scripts/sync_releases.py --dry-run \
+  --output-json sync-result.json --summary-file sync-summary.md
+
+# 写回权限未扩大的安全更新
+python3 scripts/sync_releases.py --apply-safe \
+  --output-json sync-result.json --summary-file sync-summary.md
+
+# 只写回指定插件（用于提权审批分支）
+python3 scripts/sync_releases.py --plugin-id melody.notes --apply-plugin melody.notes
+```
+
+不指定 `--apply-safe` / `--apply-plugin` 时只巡检、不写回 `index.json`。
+
+可选设置 `GITHUB_TOKEN` 提高 API 限额。结构化 JSON 包含 `safe_updates`、`permission_review_updates`、`errors`，以及 `skipped` / `applied` 辅助信息。
+
+## 七、协议兼容
 
 - 宿主当前支持 `schema_version = 1`；更高的版本会拒绝解析，缺省则按当前版本处理。
 - 索引是不可信输入：宿主会丢弃 `id` 非法的条目，并按 `id` 去重（保留首个）。

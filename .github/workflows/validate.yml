@@ -36,7 +36,9 @@ jobs:
           scripts/validate_index.py
           scripts/pack_plugin.py
           scripts/verify_pr_packages.py
+          scripts/sync_releases.py
           tests/test_verify_pr_packages.py
+          tests/test_sync_releases.py
 
       - name: 运行验包脚本单测
         run: python3 -m unittest discover -s tests -v
