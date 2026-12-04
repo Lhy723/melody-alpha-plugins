@@ -1,11 +1,11 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-03T14:18:01Z",
+  "updated_at": "2026-12-04T18:19:45Z",
   "plugins": [
     {
       "id": "melody.notes",
       "name": "本地文档库",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "author": "Lhy723",
       "description": "类 Obsidian 的本地 Markdown 知识库：递归目录树、正文搜索、新建文档、原生 Markdown 预览、就地编辑与文档关联图",
       "icon": "book-open",
@@ -18,15 +18,15 @@
       "permissions": {
         "fs_read": true,
         "fs_write": true,
-        "http_domains": [],
         "kv": true,
         "notifications": false,
         "process_exec": false,
+        "http_domains": [],
         "bus_invoke": []
       },
       "homepage": "https://github.com/Lhy723/melody-plugin-notes",
-      "download_url": "https://github.com/Lhy723/melody-plugin-notes/releases/download/v0.1.0/melody.notes-0.1.0.zip",
-      "sha256": "ed4cccf239bbb10a7fdd482a3becadcf95431cfd2597235ad5eed10cd9eea477",
+      "download_url": "https://github.com/Lhy723/melody-plugin-notes/releases/download/v0.2.0/melody.notes-0.2.0.zip",
+      "sha256": "9a1b83287631bfb21f0b0f4e1a5ff33709b31a809cf6531f0931c82ffee8da33",
       "min_host_version": "0.1.0"
     }
   ]
