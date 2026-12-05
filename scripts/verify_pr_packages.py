@@ -908,16 +908,15 @@ def inspect_package(
                     f"plugin.toml=`{runtime_tier}` / index.json=`{index_tier}`；"
                     "sidecar 插件必须在索引显式声明 runtime_tier = \"sidecar\""
                 )
-            if "sidecar_entries" in entry:
-                declared_sidecars = normalize_sidecar_entries(
-                    entry.get("sidecar_entries"), "index.json"
+            declared_sidecars = normalize_sidecar_entries(
+                entry.get("sidecar_entries"), "index.json"
+            )
+            if declared_sidecars != sidecar_entries:
+                raise VerificationError(
+                    "sidecar_entries 声明不一致（防止索引隐藏原生二进制）："
+                    f"plugin.toml={json.dumps(sidecar_entries, ensure_ascii=False)} / "
+                    f"index.json={json.dumps(declared_sidecars, ensure_ascii=False)}"
                 )
-                if declared_sidecars != sidecar_entries:
-                    raise VerificationError(
-                        "sidecar_entries 声明不一致（防止索引隐藏原生二进制）："
-                        f"plugin.toml={json.dumps(sidecar_entries, ensure_ascii=False)} / "
-                        f"index.json={json.dumps(declared_sidecars, ensure_ascii=False)}"
-                    )
 
         def check_package_file(full_name: str, label: str) -> None:
             info = info_by_name.get(full_name)
@@ -932,25 +931,26 @@ def inspect_package(
 
         manifest_entry = manifest.get("entry", DEFAULT_ENTRY)
         if runtime_tier == "sidecar":
-            if sidecar_entries:
-                for key, relative in sidecar_entries.items():
-                    check_package_file(
-                        f"{prefix}{relative}",
-                        f"sidecar_entries.{key} 声明的入口文件",
-                    )
-                entry_name = next(iter(sidecar_entries.values()))
-            else:
-                if not isinstance(manifest_entry, str) or not is_safe_relative_path(
-                    manifest_entry
-                ):
-                    raise VerificationError(
-                        f"sidecar 入口路径非法：`{manifest_entry}`（必须是包内安全相对路径）"
-                    )
-                check_package_file(
-                    f"{prefix}{manifest_entry}",
-                    "sidecar 入口文件",
+            # 宿主的入口选择：先命中当前平台的 <os>-<arch> 键，未命中回退 manifest.entry。
+            # 因此 entry 是真实的启动路径，必须始终校验，不能只信 sidecar_entries。
+            if not isinstance(manifest_entry, str) or not is_safe_relative_path(
+                manifest_entry
+            ):
+                raise VerificationError(
+                    f"sidecar 入口路径非法：`{manifest_entry}`（必须是包内安全相对路径）"
                 )
-                entry_name = manifest_entry
+            check_package_file(f"{prefix}{manifest_entry}", "sidecar 回退入口文件")
+            if sidecar_entries and manifest_entry not in set(sidecar_entries.values()):
+                raise VerificationError(
+                    "sidecar 的 entry 未列入 sidecar_entries（宿主在无平台键时会启动它，"
+                    f"却从未经过索引声明与审批）：`{manifest_entry}`"
+                )
+            for key, relative in sidecar_entries.items():
+                check_package_file(
+                    f"{prefix}{relative}",
+                    f"sidecar_entries.{key} 声明的入口文件",
+                )
+            entry_name = manifest_entry
         else:
             entry_name = validate_entry_name(manifest_entry)
             entry_path = f"{prefix}{entry_name}"

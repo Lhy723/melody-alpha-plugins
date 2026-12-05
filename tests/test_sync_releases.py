@@ -273,6 +273,7 @@ class SyncReleasesTest(unittest.TestCase):
         new_runtime_tier: str | None = None,
         old_sidecar_entries: dict[str, str] | None = None,
         new_sidecar_entries: dict[str, str] | None = None,
+        extra: dict[str, bytes] | None = None,
     ):
         repo = repo or f"acme/{plugin_id.replace('.', '-')}"
         package = make_package(
@@ -284,6 +285,7 @@ class SyncReleasesTest(unittest.TestCase):
             entry_bytes=entry_bytes,
             runtime_tier=new_runtime_tier,
             sidecar_entries=new_sidecar_entries,
+            extra=extra,
         )
         entry_data = make_entry(
             plugin_id,
@@ -494,6 +496,32 @@ class SyncReleasesTest(unittest.TestCase):
                     stored["sidecar_entries"], sidecar_entries
                 )
                 self.assert_valid_index(index)
+
+    def test_sidecar_entry_not_listed_is_rejected_by_sync(self) -> None:
+        entry, release, asset_url, package = self.fixture(
+            "melody.unlisted",
+            repo="acme/unlisted",
+            entry="bin/other",
+            entry_bytes=b"#!/bin/sh\necho other\n",
+            old_runtime_tier="sidecar",
+            new_runtime_tier="sidecar",
+            new_sidecar_entries={"worker": "bin/worker"},
+            extra={"bin/worker": b"#!/bin/sh\necho worker\n"},
+        )
+        index = self.write_index([entry])
+        result = self.run_sync(
+            index, {"acme/unlisted": release}, {asset_url: package}
+        )
+
+        self.assertEqual(result.safe_updates, [])
+        self.assertEqual(result.permission_review_updates, [])
+        self.assertEqual([item["id"] for item in result.errors], ["melody.unlisted"])
+        self.assertTrue(
+            any(
+                "未列入" in item["message"]
+                for item in result.errors
+            )
+        )
 
     def test_version_equal_or_lower_is_skipped(self) -> None:
         same_entry = make_entry("melody.same", "0.2.0", repo="acme/same")

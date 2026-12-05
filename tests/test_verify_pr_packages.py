@@ -324,23 +324,92 @@ class VerifyPrPackagesTest(unittest.TestCase):
         self.assertTrue(result.success, result.errors)
 
     def test_sidecar_missing_declared_binary_rejected(self) -> None:
+        sidecar_entries = {"worker": "bin/worker", "helper": "bin/missing-helper"}
         package = make_package(
             self.root / "sidecar-missing.zip",
             manifest_entry="bin/worker",
             entry_bytes=b"#!/bin/sh\n",
             runtime_tier="sidecar",
-            sidecar_entries={"worker": "bin/missing-worker"},
+            sidecar_entries=sidecar_entries,
         )
         result = self.audit(
             entry_for(
                 package,
                 runtime_tier="sidecar",
-                sidecar_entries={"worker": "bin/missing-worker"},
+                sidecar_entries=sidecar_entries,
             ),
             mode="all",
         )
         self.assertFalse(result.success)
         self.assertTrue(any("不存在" in error for error in result.errors))
+
+    def test_sidecar_entry_must_be_listed_in_sidecar_entries(self) -> None:
+        package = make_package(
+            self.root / "sidecar-entry-unlisted.zip",
+            manifest_entry="bin/other",
+            entry_bytes=b"#!/bin/sh\necho other\n",
+            runtime_tier="sidecar",
+            sidecar_entries={"worker": "bin/worker"},
+            extra={"bin/worker": b"#!/bin/sh\necho worker\n"},
+        )
+        result = self.audit(
+            entry_for(
+                package,
+                runtime_tier="sidecar",
+                sidecar_entries={"worker": "bin/worker"},
+            ),
+            mode="all",
+        )
+        self.assertFalse(result.success)
+        self.assertTrue(
+            any("未列入 sidecar_entries" in error for error in result.errors)
+        )
+
+    def test_sidecar_fallback_entry_must_exist(self) -> None:
+        package = make_package(
+            self.root / "sidecar-no-fallback.zip",
+            include_entry=False,
+            runtime_tier="sidecar",
+            sidecar_entries={"worker": "bin/worker"},
+            extra={"bin/worker": b"#!/bin/sh\necho worker\n"},
+        )
+        result = self.audit(
+            entry_for(
+                package,
+                runtime_tier="sidecar",
+                sidecar_entries={"worker": "bin/worker"},
+            ),
+            mode="all",
+        )
+        self.assertFalse(result.success)
+        self.assertTrue(
+            any("plugin.wasm" in error for error in result.errors)
+        )
+
+    def test_sidecar_with_platform_key_requires_fallback_entry(self) -> None:
+        sidecar_entries = {
+            "worker": "bin/worker",
+            "macos-aarch64": "bin/worker",
+        }
+        package = make_package(
+            self.root / "sidecar-platform.zip",
+            include_entry=False,
+            runtime_tier="sidecar",
+            sidecar_entries=sidecar_entries,
+            extra={"bin/worker": b"#!/bin/sh\necho worker\n"},
+        )
+        result = self.audit(
+            entry_for(
+                package,
+                runtime_tier="sidecar",
+                sidecar_entries=sidecar_entries,
+            ),
+            mode="all",
+        )
+        self.assertFalse(result.success)
+        self.assertTrue(
+            any("回退入口" in error for error in result.errors)
+        )
 
     def test_sidecar_path_traversal_rejected(self) -> None:
         package = make_package(

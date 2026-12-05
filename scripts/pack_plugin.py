@@ -372,7 +372,7 @@ def check_package_files(
     if len(files) > MAX_FILES:
         raise PackError(f"包内文件数 {len(files)} 超过上限 {MAX_FILES}")
 
-    for entry_name in required_entries:
+    for entry_name in dict.fromkeys(required_entries):
         if entry_name not in names:
             raise PackError(f"插件目录缺少入口文件 `{entry_name}`")
         entry_path = package_root / entry_name
@@ -550,7 +550,13 @@ def pack(args: argparse.Namespace) -> PackResult:
         entry_name = resolve_sidecar_path(
             manifest.get("entry", DEFAULT_ENTRY_NAME), "`entry`"
         )
-        required_entries = list(sidecar_entries.values()) or [entry_name]
+        if sidecar_entries and entry_name not in set(sidecar_entries.values()):
+            raise PackError(
+                f"`entry` = `{entry_name}` 未列入 `[sidecar_entries]`；"
+                "宿主在当前平台没有对应键时会回退启动 `entry`，"
+                "它必须同时出现在 sidecar_entries 中才经过索引声明与审批"
+            )
+        required_entries = [entry_name, *sidecar_entries.values()]
     else:
         sidecar_entries = {}
         entry_name = resolve_entry_name(manifest)
@@ -624,12 +630,7 @@ def pack(args: argparse.Namespace) -> PackResult:
     )
 
 
-def main(argv: list[str] | None = None) -> int:
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8")
-    if hasattr(sys.stderr, "reconfigure"):
-        sys.stderr.reconfigure(encoding="utf-8")
-
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="把 Melody Alpha 插件目录打包成符合市场规范的 .zip。"
     )
@@ -687,6 +688,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--min-host-version", default="", help="最低宿主版本，如 0.1.0"
     )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8")
+
+    parser = build_parser()
     args = parser.parse_args(argv)
 
     try:

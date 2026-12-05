@@ -106,6 +106,8 @@ worker = "bin/worker"
 "linux-x86_64" = "bin/worker-linux-x86_64"
 ```
 
+`entry` 是**回退入口**：宿主在当前平台没有对应 `<os>-<arch>` 键时启动它。因此只要声明了 `[sidecar_entries]`，`entry` 必须同时出现在其中某个值里（上例的 `bin/worker`），且该文件必须真实存在于包内 —— 否则宿主会在一个从未被索引声明、也从未经过审批的路径上运行原生代码。校验脚本、打包脚本与 Release 同步都会强制这条规则。
+
 > Sidecar 是原生可信进程，以当前用户身份运行，**不受 WASM 权限沙箱限制**。任何插件首次声明或从 `wasm` 升级为 `sidecar`，都必须走提权审批 PR，不能由同步机器人直推。
 
 发布包安全约束（`scripts/pack_plugin.py` 会强制校验）：
@@ -118,7 +120,7 @@ worker = "bin/worker"
 | 压缩包体积 | ≤ 32 MiB |
 | 解压后体积 | ≤ 64 MiB |
 | 文件数 | ≤ 64 |
-| 入口 | WASM 档：包根目录下的 `.wasm` 普通文件，不能为空，且前 4 字节必须是 `\0asm`；Sidecar 档：`plugin.toml` 的 `entry` 与 `[sidecar_entries]` 声明的二进制必须存在、非空、位于包内且无路径穿越 |
+| 入口 | WASM 档：包根目录下的 `.wasm` 普通文件，不能为空，且前 4 字节必须是 `\0asm`；Sidecar 档：`entry`（平台未命中时的回退入口）必须存在且列入 `[sidecar_entries]`，映射里的每个二进制都必须存在、非空、位于包内且无路径穿越 |
 
 ### 2.2 打包
 
@@ -322,7 +324,7 @@ python3 scripts/verify_pr_packages.py --all --allow-local-url
 - **包结构**：兼容扁平包与单层 `<id>/` 目录包，禁止夹带 `settings.json`；
 - **权限一致性**：`plugin.toml` 的 `id` / `version` 必须与索引一致，11 项权限（缺省按 `false` / `[]`）必须与索引完全一致，防止索引隐藏真实权限；
 - **运行时档位**：`runtime_tier` 必须与包内清单一致；Sidecar 插件必须在索引显式声明 `runtime_tier = "sidecar"`，且 `sidecar_entries` 声明（如填写）必须与包内清单完全一致；
-- **入口**：WASM 档的 `manifest.entry`（缺省 `plugin.wasm`）必须存在、非空、≤ 64 MiB，且前 4 字节为 WASM 魔数；Sidecar 档不要求 `plugin.wasm`，改为校验 `[sidecar_entries]` 声明的每个原生二进制存在、非空、≤ 64 MiB，且路径位于包内、无 `..` 穿越。
+- **入口**：WASM 档的 `manifest.entry`（缺省 `plugin.wasm`）必须存在、非空、≤ 64 MiB，且前 4 字节为 WASM 魔数；Sidecar 档不要求 `plugin.wasm`，但 `entry`（平台未命中时的回退入口）必须存在并列入 `[sidecar_entries]`，映射里的每个原生二进制也必须存在、非空、≤ 64 MiB，且路径位于包内、无 `..` 穿越。
 
 无论通过还是失败，都会生成中文 Markdown 报告，列出每个插件的版本变化、运行时档位、包体积、SHA-256、权限清单与失败原因，并高亮 `fs_write` / `process_exec` / `pty` / `background_daemon` / `local_server` / `os_automation` / `http_domains` 等高危权限与 Sidecar 档位。
 
