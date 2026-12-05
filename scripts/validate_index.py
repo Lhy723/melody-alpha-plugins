@@ -333,7 +333,7 @@ def check_marketplace_url(
         )
         return
     if scheme == "file":
-        if parts.netloc not in ("", "localhost") or not parts.path.startswith("/"):
+        if parts.netloc != "" or not parts.path.startswith("/"):
             report.error(where, f"`{field}` 的 file:// 只允许绝对路径")
         return
     report.error(
