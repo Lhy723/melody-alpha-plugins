@@ -149,7 +149,11 @@ jobs:
             git push --force origin "HEAD:refs/heads/$branch"
 
             review_count=$(jq '.permission_review_updates | length' "perm-$id.json")
-            if [ "$review_count" -gt 0 ]; then
+            sidecar_escalated=$(jq -r '.permission_review_updates[0].permission_diff.sidecar_escalation // false' "perm-$id.json")
+            if [ "$review_count" -gt 0 ] && [ "$sidecar_escalated" = "true" ]; then
+              title="插件更新待审批：$id（Sidecar 原生进程提权）"
+              jq -r '.permission_review_updates[0].pr_body' "perm-$id.json" > "perm-$id-body.md"
+            elif [ "$review_count" -gt 0 ]; then
               title="插件更新待审批：$id（权限有扩大）"
               jq -r '.permission_review_updates[0].pr_body' "perm-$id.json" > "perm-$id-body.md"
             else

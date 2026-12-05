@@ -31,6 +31,10 @@ def default_permissions(**overrides: Any) -> dict[str, Any]:
         "kv": False,
         "notifications": False,
         "process_exec": False,
+        "pty": False,
+        "background_daemon": False,
+        "local_server": False,
+        "os_automation": False,
         "bus_invoke": [],
     }
     permissions.update(overrides)
@@ -44,6 +48,8 @@ def plugin_toml(
     permissions: dict[str, Any] | None = None,
     entry: str = "plugin.wasm",
     include_permissions: bool = True,
+    runtime_tier: str | None = None,
+    sidecar_entries: dict[str, str] | None = None,
 ) -> bytes:
     permissions = default_permissions() if permissions is None else permissions
     lines = [
@@ -52,12 +58,22 @@ def plugin_toml(
         f'version = "{version}"',
         'description = "用于单元测试的插件"',
         f'entry = "{entry}"',
-        "",
-        "[navigation]",
-        'icon = "sparkles"',
-        'label = "测试"',
-        "order = 100",
     ]
+    if runtime_tier is not None:
+        lines.append(f'runtime_tier = "{runtime_tier}"')
+    lines.extend(
+        [
+            "",
+            "[navigation]",
+            'icon = "sparkles"',
+            'label = "测试"',
+            "order = 100",
+        ]
+    )
+    if sidecar_entries:
+        lines.extend(["", "[sidecar_entries]"])
+        for key, path in sidecar_entries.items():
+            lines.append(f'"{key}" = "{path}"')
     if include_permissions:
         lines.extend(["", "[permissions]"])
         for key in (
@@ -67,6 +83,10 @@ def plugin_toml(
             "kv",
             "notifications",
             "process_exec",
+            "pty",
+            "background_daemon",
+            "local_server",
+            "os_automation",
             "bus_invoke",
         ):
             value = permissions.get(
@@ -87,6 +107,10 @@ def make_package(
     entry_bytes: bytes = WASM,
     extra: dict[str, bytes] | None = None,
     include_permissions: bool = True,
+    include_entry: bool = True,
+    runtime_tier: str | None = None,
+    sidecar_entries: dict[str, str] | None = None,
+    directory_entries: list[str] | None = None,
     modes: dict[str, int] | None = None,
 ) -> Path:
     prefix = f"{PLUGIN_ID}/" if wrapped else ""
@@ -97,14 +121,22 @@ def make_package(
             permissions=manifest_permissions,
             entry=manifest_entry,
             include_permissions=include_permissions,
+            runtime_tier=runtime_tier,
+            sidecar_entries=sidecar_entries,
         ),
-        f"{prefix}{manifest_entry}": entry_bytes,
     }
+    if include_entry:
+        files[f"{prefix}{manifest_entry}"] = entry_bytes
     if extra:
         files.update(extra)
 
     modes = modes or {}
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name in directory_entries or []:
+            directory_name = name if name.endswith("/") else f"{name}/"
+            info = zipfile.ZipInfo(directory_name)
+            info.external_attr = (0o040755 << 16) | 0x10
+            archive.writestr(info, b"")
         for name, data in files.items():
             info = zipfile.ZipInfo(name)
             info.external_attr = modes.get(name, 0o100644) << 16
@@ -217,6 +249,166 @@ class VerifyPrPackagesTest(unittest.TestCase):
         result = self.audit(entry_for(package), mode="all")
         self.assertFalse(result.success)
         self.assertTrue(any("WASM" in error for error in result.errors))
+
+    def test_v3_permissions_are_compared(self) -> None:
+        permissions = default_permissions(
+            pty=True,
+            background_daemon=True,
+            local_server=True,
+            os_automation=True,
+        )
+        package = make_package(
+            self.root / "v3.zip", manifest_permissions=permissions
+        )
+        result = self.audit(
+            entry_for(package, permissions=permissions), mode="all"
+        )
+        self.assertTrue(result.success, result.errors)
+        self.assertTrue(result.manifest_permissions["pty"])
+        self.assertTrue(result.manifest_permissions["background_daemon"])
+        self.assertTrue(result.manifest_permissions["local_server"])
+        self.assertTrue(result.manifest_permissions["os_automation"])
+
+    def test_v3_permission_spoof_rejected(self) -> None:
+        package = make_package(
+            self.root / "v3-spoof.zip",
+            manifest_permissions=default_permissions(os_automation=True),
+        )
+        result = self.audit(entry_for(package), mode="all")
+        self.assertFalse(result.success)
+        self.assertTrue(
+            any("os_automation" in error for error in result.errors)
+        )
+
+    def test_sidecar_package_without_wasm_passes(self) -> None:
+        sidecar_entries = {"worker": "bin/worker"}
+        for wrapped in (False, True):
+            package = make_package(
+                self.root / f"sidecar-{wrapped}.zip",
+                wrapped=wrapped,
+                manifest_entry="bin/worker",
+                entry_bytes=b"#!/bin/sh\necho ok\n",
+                runtime_tier="sidecar",
+                sidecar_entries=sidecar_entries,
+            )
+            result = self.audit(
+                entry_for(
+                    package,
+                    runtime_tier="sidecar",
+                    sidecar_entries=sidecar_entries,
+                ),
+                mode="all",
+            )
+            self.assertTrue(result.success, result.errors)
+            self.assertEqual(result.runtime_tier, "sidecar")
+
+    def test_wrapped_sidecar_with_directory_entries_passes(self) -> None:
+        sidecar_entries = {"worker": "bin/worker"}
+        package = make_package(
+            self.root / "sidecar-dirs.zip",
+            wrapped=True,
+            manifest_entry="bin/worker",
+            entry_bytes=b"#!/bin/sh\n",
+            runtime_tier="sidecar",
+            sidecar_entries=sidecar_entries,
+            directory_entries=[f"{PLUGIN_ID}/bin/"],
+        )
+        result = self.audit(
+            entry_for(
+                package,
+                runtime_tier="sidecar",
+                sidecar_entries=sidecar_entries,
+            ),
+            mode="all",
+        )
+        self.assertTrue(result.success, result.errors)
+
+    def test_sidecar_missing_declared_binary_rejected(self) -> None:
+        package = make_package(
+            self.root / "sidecar-missing.zip",
+            manifest_entry="bin/worker",
+            entry_bytes=b"#!/bin/sh\n",
+            runtime_tier="sidecar",
+            sidecar_entries={"worker": "bin/missing-worker"},
+        )
+        result = self.audit(
+            entry_for(
+                package,
+                runtime_tier="sidecar",
+                sidecar_entries={"worker": "bin/missing-worker"},
+            ),
+            mode="all",
+        )
+        self.assertFalse(result.success)
+        self.assertTrue(any("不存在" in error for error in result.errors))
+
+    def test_sidecar_path_traversal_rejected(self) -> None:
+        package = make_package(
+            self.root / "sidecar-traversal.zip",
+            manifest_entry="bin/worker",
+            entry_bytes=b"#!/bin/sh\n",
+            runtime_tier="sidecar",
+            sidecar_entries={"worker": "../evil"},
+        )
+        result = self.audit(
+            entry_for(
+                package,
+                runtime_tier="sidecar",
+                sidecar_entries={"worker": "../evil"},
+            ),
+            mode="all",
+        )
+        self.assertFalse(result.success)
+        self.assertTrue(
+            any("安全相对路径" in error for error in result.errors)
+        )
+
+    def test_sidecar_tier_must_be_declared_in_index(self) -> None:
+        sidecar_entries = {"worker": "bin/worker"}
+        package = make_package(
+            self.root / "sidecar-tier.zip",
+            manifest_entry="bin/worker",
+            entry_bytes=b"#!/bin/sh\n",
+            runtime_tier="sidecar",
+            sidecar_entries=sidecar_entries,
+        )
+        result = self.audit(entry_for(package), mode="all")
+        self.assertFalse(result.success)
+        self.assertTrue(
+            any("运行时档位不一致" in error for error in result.errors)
+        )
+
+    def test_sidecar_entries_must_match_index(self) -> None:
+        package = make_package(
+            self.root / "sidecar-entries.zip",
+            manifest_entry="bin/worker",
+            entry_bytes=b"#!/bin/sh\n",
+            runtime_tier="sidecar",
+            sidecar_entries={"worker": "bin/worker"},
+        )
+        result = self.audit(
+            entry_for(
+                package,
+                runtime_tier="sidecar",
+                sidecar_entries={"worker": "bin/other"},
+            ),
+            mode="all",
+        )
+        self.assertFalse(result.success)
+        self.assertTrue(
+            any("sidecar_entries 声明不一致" in error for error in result.errors)
+        )
+
+    def test_wasm_package_still_rejects_subdirectories(self) -> None:
+        package = make_package(
+            self.root / "wasm-subdir.zip",
+            extra={"bin/worker": b"#!/bin/sh\n"},
+        )
+        result = self.audit(entry_for(package), mode="all")
+        self.assertFalse(result.success)
+        self.assertTrue(
+            any("不允许子目录" in error for error in result.errors)
+        )
 
     def test_same_version_silent_swap_rejected(self) -> None:
         old_package = make_package(

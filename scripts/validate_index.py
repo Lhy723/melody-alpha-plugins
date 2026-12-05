@@ -40,8 +40,13 @@ MAX_DOMAIN_LEN = 253
 MAX_PERMISSION_ITEMS = 64
 MAX_VERSION_LEN = 64
 MAX_METHOD_LEN = 128
+MAX_SIDECAR_ENTRIES = 16
+MAX_SIDECAR_KEY_LEN = 64
+MAX_ENTRY_PATH_LEN = 512
+MAX_PATH_SEGMENT_BYTES = 255
 
 CATEGORIES = ("knowledge", "productivity", "assistant", "developer")
+RUNTIME_TIERS = ("wasm", "sidecar")
 
 TOP_LEVEL_KEYS = {"schema_version", "updated_at", "plugins"}
 ENTRY_KEYS = {
@@ -51,10 +56,14 @@ ENTRY_KEYS = {
     "author",
     "description",
     "icon",
+    "icon_url",
     "category",
     "tags",
     "permissions",
+    "runtime_tier",
+    "sidecar_entries",
     "homepage",
+    "readme_url",
     "download_url",
     "sha256",
     "min_host_version",
@@ -75,12 +84,28 @@ PERMISSION_KEYS = {
     "kv",
     "notifications",
     "process_exec",
+    "pty",
+    "background_daemon",
+    "local_server",
+    "os_automation",
     "bus_invoke",
 }
-PERMISSION_BOOL_KEYS = ("fs_read", "fs_write", "kv", "notifications", "process_exec")
+PERMISSION_BOOL_KEYS = (
+    "fs_read",
+    "fs_write",
+    "kv",
+    "notifications",
+    "process_exec",
+    "pty",
+    "background_daemon",
+    "local_server",
+    "os_automation",
+)
 PERMISSION_LIST_KEYS = ("http_domains", "bus_invoke")
 
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9.-]*[a-z0-9]$")
+SIDECAR_KEY_RE = re.compile(r"^[a-z0-9](?:[a-z0-9_-]{0,62}[a-z0-9])?$")
+SIDECAR_PATH_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
 ICON_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 UPDATED_AT_RE = re.compile(
@@ -268,6 +293,106 @@ def check_https_url(
         return
     if require_zip and not parts.path.endswith(".zip"):
         report.error(where, f"`{field}` 非空时必须指向 `.zip` 安装包")
+
+
+def check_marketplace_url(
+    value: Any, field: str, where: str, report: Report
+) -> None:
+    """校验 icon_url / readme_url，与宿主 validate_marketplace_url 对齐。
+
+    允许：空字符串、https://、本机回环 http://（127.0.0.1 / localhost）、
+    file:// 绝对路径。其余协议与相对路径一律拒绝。
+    """
+    if not isinstance(value, str):
+        report.error(where, f"`{field}` 必须是字符串")
+        return
+    if value == "":
+        return
+    if len(value) > MAX_URL_LEN:
+        report.error(where, f"`{field}` 长度不能超过 {MAX_URL_LEN}")
+        return
+    if any(char.isspace() for char in value) or "\\" in value:
+        report.error(where, f"`{field}` 不能包含空白或反斜杠")
+        return
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        report.error(where, f"`{field}` 不是合法 URL")
+        return
+    scheme = parts.scheme.lower()
+    if scheme == "https":
+        if not parts.netloc:
+            report.error(where, f"`{field}` 缺少域名")
+        return
+    if scheme == "http":
+        if parts.hostname in ("127.0.0.1", "localhost"):
+            return
+        report.error(
+            where,
+            f"`{field}` 只允许 https:// 或本机回环 http://127.0.0.1 / http://localhost",
+        )
+        return
+    if scheme == "file":
+        if parts.netloc not in ("", "localhost") or not parts.path.startswith("/"):
+            report.error(where, f"`{field}` 的 file:// 只允许绝对路径")
+        return
+    report.error(
+        where,
+        f"`{field}` 只允许 https://、本机回环 http:// 或 file:// 绝对路径",
+    )
+
+
+def is_valid_sidecar_key(key: str) -> bool:
+    """旁路进程逻辑名：1–64 位 `[a-z0-9_-]`，首尾不能是 `-` / `_`。"""
+    return (
+        1 <= len(key) <= MAX_SIDECAR_KEY_LEN
+        and SIDECAR_KEY_RE.fullmatch(key) is not None
+    )
+
+
+def is_safe_relative_path(value: str) -> bool:
+    """包内安全相对路径：无绝对路径、反斜杠、冒号、控制字符与 `.` / `..` 段。"""
+    if not value or len(value) > MAX_ENTRY_PATH_LEN:
+        return False
+    if value.startswith("/") or "\\" in value or ":" in value:
+        return False
+    if any(ord(char) < 32 for char in value):
+        return False
+    if SIDECAR_PATH_RE.fullmatch(value) is None:
+        return False
+    for part in value.split("/"):
+        if part in (".", ".."):
+            return False
+        if len(part.encode("utf-8")) > MAX_PATH_SEGMENT_BYTES:
+            return False
+    return True
+
+
+def check_sidecar_entries(value: Any, where: str, report: Report) -> None:
+    if not isinstance(value, dict):
+        report.error(where, "`sidecar_entries` 必须是 JSON 对象（逻辑名 → 包内相对路径）")
+        return
+    if len(value) > MAX_SIDECAR_ENTRIES:
+        report.error(
+            where,
+            f"`sidecar_entries` 最多 {MAX_SIDECAR_ENTRIES} 项（当前 {len(value)}）",
+        )
+    for key, path in value.items():
+        item_where = f"{where}.{key}"
+        if not is_valid_sidecar_key(key):
+            report.error(
+                item_where,
+                f"旁路进程逻辑名非法：`{key}`（只允许小写字母/数字/`-`/`_`，"
+                f"长度 1–{MAX_SIDECAR_KEY_LEN}，首尾不能是 `-` / `_`）",
+            )
+        if not isinstance(path, str):
+            report.error(item_where, "旁路进程路径必须是字符串")
+        elif not is_safe_relative_path(path):
+            report.error(
+                item_where,
+                f"旁路进程路径非法：`{path}`（必须是包内安全相对路径，"
+                "不允许绝对路径、反斜杠、冒号或 `..` 穿越）",
+            )
 
 
 def is_valid_method_name(method: str) -> bool:
@@ -459,6 +584,32 @@ def check_entry(entry: Any, where: str, report: Report) -> None:
 
     if "permissions" in entry:
         check_permissions(entry["permissions"], f"{where}.permissions", report)
+
+    if "runtime_tier" in entry:
+        runtime_tier = entry["runtime_tier"]
+        if not isinstance(runtime_tier, str) or runtime_tier not in RUNTIME_TIERS:
+            report.error(
+                f"{where}.runtime_tier",
+                "`runtime_tier` 只能是 `wasm` 或 `sidecar`",
+            )
+
+    if "sidecar_entries" in entry:
+        check_sidecar_entries(
+            entry["sidecar_entries"], f"{where}.sidecar_entries", report
+        )
+        if entry["sidecar_entries"] and entry.get("runtime_tier", "wasm") == "wasm":
+            report.error(
+                f"{where}.sidecar_entries",
+                "`sidecar_entries` 仅允许在 `runtime_tier` 为 `sidecar` 时声明",
+            )
+
+    if "icon_url" in entry:
+        check_marketplace_url(entry["icon_url"], "icon_url", f"{where}.icon_url", report)
+
+    if "readme_url" in entry:
+        check_marketplace_url(
+            entry["readme_url"], "readme_url", f"{where}.readme_url", report
+        )
 
     if "homepage" in entry:
         check_https_url(entry["homepage"], "homepage", f"{where}.homepage", report)

@@ -5,11 +5,14 @@
   "author": "your-github-name",
   "description": "一句话说明这个插件解决什么问题。",
   "icon": "sparkles",
+  "icon_url": "",
   "category": "productivity",
   "tags": [
     "示例",
     "template"
   ],
+  "runtime_tier": "wasm",
+  "sidecar_entries": {},
   "permissions": {
     "fs_read": false,
     "fs_write": false,
@@ -17,9 +20,14 @@
     "kv": false,
     "notifications": false,
     "process_exec": false,
+    "pty": false,
+    "background_daemon": false,
+    "local_server": false,
+    "os_automation": false,
     "bus_invoke": []
   },
   "homepage": "https://github.com/Lhy723/melody-alpha-plugins",
+  "readme_url": "",
   "download_url": "",
   "sha256": "",
   "min_host_version": "0.1.0"

@@ -7,9 +7,10 @@
 2. 调 GitHub REST API 取 latest Release（忽略 draft / prerelease）；
 3. 用语义化版本与当前条目比较，只处理严格更高的版本；
 4. 下载 Release 里的 .zip，复用 verify_pr_packages.py 的全套安全闸门；
-5. 解析包内 plugin.toml，比较新旧 7 项权限：
-   - 权限未扩大 → safe_updates；
-   - 任意布尔权限 false→true，或 http_domains / bus_invoke 新增条目
+5. 解析包内 plugin.toml，比较新旧 11 项权限与运行时档位：
+   - 权限未扩大且档位未升级 → safe_updates；
+   - 任意布尔权限 false→true，或 http_domains / bus_invoke 新增条目，
+     或首次声明 / 从 wasm 升级为 sidecar 档位
      → permission_review_updates（必须人工审批）；
 6. 输出结构化 JSON、Markdown 巡检报告，并可按模式写回 index.json。
 
@@ -88,10 +89,27 @@ class PermissionDiff:
     removed: dict[str, Any] = field(default_factory=dict)
     old: dict[str, Any] = field(default_factory=dict)
     new: dict[str, Any] = field(default_factory=dict)
+    old_runtime_tier: str = "wasm"
+    new_runtime_tier: str = "wasm"
+    sidecar_entries_added: dict[str, str] = field(default_factory=dict)
+    sidecar_entries_removed: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def sidecar_escalation(self) -> bool:
+        """首次声明或从 wasm 升级为 sidecar：原生可信进程提权。"""
+        return (
+            self.new_runtime_tier == "sidecar"
+            and self.old_runtime_tier != "sidecar"
+        )
 
     @property
     def summary(self) -> str:
         parts: list[str] = []
+        if self.sidecar_escalation:
+            parts.append(
+                f"runtime_tier: {self.old_runtime_tier} → sidecar"
+                "（原生可信进程，需人工审批）"
+            )
         for key, value in self.added.items():
             if key in verify.PERMISSION_BOOL_KEYS:
                 parts.append(f"{key}: false → true")
@@ -106,6 +124,16 @@ class PermissionDiff:
                 parts.append(
                     f"{key} 移除 {json.dumps(value, ensure_ascii=False)}"
                 )
+        if self.sidecar_entries_added:
+            parts.append(
+                "sidecar_entries 新增 "
+                + json.dumps(self.sidecar_entries_added, ensure_ascii=False)
+            )
+        if self.sidecar_entries_removed:
+            parts.append(
+                "sidecar_entries 移除 "
+                + json.dumps(self.sidecar_entries_removed, ensure_ascii=False)
+            )
         return "；".join(parts) if parts else "无变化"
 
     def to_dict(self) -> dict[str, Any]:
@@ -115,6 +143,11 @@ class PermissionDiff:
             "removed": self.removed,
             "old": self.old,
             "new": self.new,
+            "old_runtime_tier": self.old_runtime_tier,
+            "new_runtime_tier": self.new_runtime_tier,
+            "sidecar_escalation": self.sidecar_escalation,
+            "sidecar_entries_added": self.sidecar_entries_added,
+            "sidecar_entries_removed": self.sidecar_entries_removed,
         }
 
 
@@ -134,6 +167,9 @@ class ReleaseUpdate:
     new_permissions: dict[str, Any]
     permission_diff: PermissionDiff
     entry: dict[str, Any]
+    old_runtime_tier: str = "wasm"
+    new_runtime_tier: str = "wasm"
+    sidecar_entries: dict[str, str] = field(default_factory=dict)
     pr_body: str = ""
 
     def to_dict(self) -> dict[str, Any]:
@@ -149,6 +185,9 @@ class ReleaseUpdate:
             "download_url": self.download_url,
             "sha256": self.sha256,
             "package_size": self.package_size,
+            "old_runtime_tier": self.old_runtime_tier,
+            "new_runtime_tier": self.new_runtime_tier,
+            "sidecar_entries": self.sidecar_entries,
             "old_permissions": self.old_permissions,
             "new_permissions": self.new_permissions,
             "permission_diff": self.permission_diff.to_dict(),
@@ -337,11 +376,29 @@ def match_zip_asset(
 
 
 def compare_permissions(
-    old_perms: Any, new_perms: Any
+    old_perms: Any,
+    new_perms: Any,
+    *,
+    old_runtime_tier: str = "wasm",
+    new_runtime_tier: str = "wasm",
+    old_sidecar_entries: dict[str, str] | None = None,
+    new_sidecar_entries: dict[str, str] | None = None,
 ) -> PermissionDiff:
-    """归一化比较 7 项权限；任何新增即 expanded=True。"""
+    """归一化比较 11 项权限与运行时档位。
+
+    任何权限新增、sidecar_entries 新增，或首次声明 / 从 wasm 升级为
+    sidecar 档位，都会置 ``expanded=True``，强制走提权审批。
+    """
     old = verify.normalize_permissions(old_perms, "index.json")
     new = verify.normalize_permissions(new_perms, "plugin.toml")
+    old_tier = verify.normalize_runtime_tier(old_runtime_tier, "index.json")
+    new_tier = verify.normalize_runtime_tier(new_runtime_tier, "plugin.toml")
+    old_sidecars = verify.normalize_sidecar_entries(
+        old_sidecar_entries or {}, "index.json"
+    )
+    new_sidecars = verify.normalize_sidecar_entries(
+        new_sidecar_entries or {}, "plugin.toml"
+    )
 
     added: dict[str, Any] = {}
     removed: dict[str, Any] = {}
@@ -370,12 +427,28 @@ def compare_permissions(
         if removed_items:
             removed[key] = removed_items
 
+    sidecar_entries_added = {
+        key: path
+        for key, path in new_sidecars.items()
+        if old_sidecars.get(key) != path
+    }
+    sidecar_entries_removed = {
+        key: path
+        for key, path in old_sidecars.items()
+        if new_sidecars.get(key) != path
+    }
+
+    escalates = new_tier == "sidecar" and old_tier != "sidecar"
     return PermissionDiff(
-        expanded=bool(added),
+        expanded=bool(added) or bool(sidecar_entries_added) or escalates,
         added=added,
         removed=removed,
         old=old,
         new=new,
+        old_runtime_tier=old_tier,
+        new_runtime_tier=new_tier,
+        sidecar_entries_added=sidecar_entries_added,
+        sidecar_entries_removed=sidecar_entries_removed,
     )
 
 
@@ -426,16 +499,34 @@ def _permission_table(diff: PermissionDiff) -> list[str]:
 
 def _high_risk_additions(diff: PermissionDiff) -> list[str]:
     findings: list[str] = []
+    if diff.sidecar_escalation:
+        findings.append(
+            f"runtime_tier: {diff.old_runtime_tier} → sidecar"
+            "（原生可信进程，不受 WASM 权限沙箱限制）"
+        )
     if diff.added.get("fs_write"):
         findings.append("fs_write: false → true")
     if diff.added.get("process_exec"):
         findings.append("process_exec: false → true")
+    for key in ("pty", "background_daemon", "local_server", "os_automation"):
+        if diff.added.get(key):
+            findings.append(f"{key}: false → true")
     if diff.added.get("http_domains"):
         findings.append(
             "http_domains 新增 "
             + _json_value(diff.added["http_domains"])
         )
+    if diff.sidecar_entries_added:
+        findings.append(
+            "sidecar_entries 新增 "
+            + _json_value(diff.sidecar_entries_added)
+        )
     return findings
+
+
+SIDECAR_ESCALATION_WARNING = (
+    "原生可信进程（Sidecar），不受 WASM 权限沙箱限制，需人工审批"
+)
 
 
 def render_permission_pr_body(update: ReleaseUpdate) -> str:
@@ -443,16 +534,42 @@ def render_permission_pr_body(update: ReleaseUpdate) -> str:
     lines = [
         f"## 插件更新待审批：`{update.id}`",
         "",
-        f"- 仓库：[{update.repo.full_name}]({update.repo.url})",
-        f"- 版本：`{update.old_version}` → `{update.new_version}`",
-        f"- Release：[{update.release_tag}]({update.release_url})",
-        f"- 安装包：`{update.asset_name}`"
-        f"（{verify.format_bytes(update.package_size)}）",
-        f"- SHA-256：`{update.sha256}`",
-        "",
-        "### 权限变更",
-        "",
     ]
+    if diff.sidecar_escalation:
+        lines.extend(
+            [
+                f"> ⚠️ **{SIDECAR_ESCALATION_WARNING}。**",
+                "> 本插件的原生进程以当前用户身份运行，能力不受 WASM 沙箱约束；"
+                "请逐项核对二进制来源与权限声明后再合并。",
+                "",
+            ]
+        )
+    lines.extend(
+        [
+            f"- 仓库：[{update.repo.full_name}]({update.repo.url})",
+            f"- 版本：`{update.old_version}` → `{update.new_version}`",
+            f"- Release：[{update.release_tag}]({update.release_url})",
+            f"- 安装包：`{update.asset_name}`"
+            f"（{verify.format_bytes(update.package_size)}）",
+            f"- SHA-256：`{update.sha256}`",
+            "",
+            "### 运行时档位",
+            "",
+            f"- 旧档位：`{diff.old_runtime_tier}`",
+            f"- 新档位：`{diff.new_runtime_tier}`",
+        ]
+    )
+    if diff.sidecar_escalation:
+        lines.append(f"- ⚠️ **{SIDECAR_ESCALATION_WARNING}**")
+    if update.sidecar_entries:
+        lines.append(
+            "- 原生二进制："
+            + "、".join(
+                f"`{key}` → `{path}`"
+                for key, path in update.sidecar_entries.items()
+            )
+        )
+    lines.extend(["", "### 权限变更", ""])
     lines.extend(_permission_table(diff))
     lines.append("")
     lines.append("### 高危权限新增")
@@ -462,11 +579,11 @@ def render_permission_pr_body(update: ReleaseUpdate) -> str:
         for item in high_risk:
             lines.append(f"- ⚠️ {item}")
     else:
-        lines.append("本次权限扩大未涉及 `fs_write` / `process_exec` / `http_domains`。")
+        lines.append("本次权限扩大未涉及高危权限。")
     lines.extend(
         [
             "",
-            "> 本 PR 由自动同步机器人创建。权限扩大必须由仓库 Owner 人工审核后合并，禁止自动合并。",
+            "> 本 PR 由自动同步机器人创建。权限扩大或 Sidecar 档位升级必须由仓库 Owner 人工审核后合并，禁止自动合并。",
             "",
         ]
     )
@@ -501,7 +618,7 @@ def render_safe_pr_body(updates: list[ReleaseUpdate]) -> str:
             [
                 "",
                 "> 本 PR 由自动同步机器人创建；包已通过 SHA-256、ZIP 安全闸门、"
-                "`plugin.toml` 清单与 WASM 入口检查，且权限未扩大。",
+                "`plugin.toml` 清单与入口检查，且权限未扩大、运行时档位未升级。",
             ]
         )
     lines.append("")
@@ -527,12 +644,26 @@ def build_update(
             package_path,
             {"id": plugin_id, "version": version},
             check_permissions=False,
+            check_runtime_tier=False,
         )
 
         old_permissions = verify.normalize_permissions(
             old_entry.get("permissions", {}), "index.json"
         )
-        diff = compare_permissions(old_permissions, facts.manifest_permissions)
+        old_runtime_tier = verify.normalize_runtime_tier(
+            old_entry.get("runtime_tier", "wasm"), "index.json"
+        )
+        old_sidecar_entries = verify.normalize_sidecar_entries(
+            old_entry.get("sidecar_entries", {}), "index.json"
+        )
+        diff = compare_permissions(
+            old_permissions,
+            facts.manifest_permissions,
+            old_runtime_tier=old_runtime_tier,
+            new_runtime_tier=facts.runtime_tier,
+            old_sidecar_entries=old_sidecar_entries,
+            new_sidecar_entries=facts.sidecar_entries,
+        )
 
         new_entry = dict(old_entry)
         new_entry.update(
@@ -541,8 +672,13 @@ def build_update(
                 "download_url": asset["download_url"],
                 "sha256": digest,
                 "permissions": facts.manifest_permissions,
+                "runtime_tier": facts.runtime_tier,
             }
         )
+        if facts.sidecar_entries:
+            new_entry["sidecar_entries"] = facts.sidecar_entries
+        else:
+            new_entry.pop("sidecar_entries", None)
 
         release_tag = str(release.get("tag_name", ""))
         release_url = release.get("html_url")
@@ -564,6 +700,9 @@ def build_update(
             new_permissions=facts.manifest_permissions,
             permission_diff=diff,
             entry=new_entry,
+            old_runtime_tier=old_runtime_tier,
+            new_runtime_tier=facts.runtime_tier,
+            sidecar_entries=dict(facts.sidecar_entries),
         )
         if diff.expanded:
             update.pr_body = render_permission_pr_body(update)
@@ -799,14 +938,16 @@ def render_summary(result: SyncResult) -> str:
     if result.permission_review_updates:
         lines.extend(
             [
-                "## 待审批（权限扩大）",
+                "## 待审批（权限扩大 / Sidecar 提权）",
                 "",
-                "| 插件 | 版本 | 新增权限 | 状态 |",
+                "| 插件 | 版本 | 变更 | 状态 |",
                 "| --- | --- | --- | --- |",
             ]
         )
         for update in result.permission_review_updates:
             status = "⚠️ 待 Owner 审批"
+            if update.permission_diff.sidecar_escalation:
+                status = "⚠️ Sidecar 提权，待 Owner 审批"
             if update.id in result.applied:
                 status = "⚠️ 已写回索引，待审批"
             lines.append(
