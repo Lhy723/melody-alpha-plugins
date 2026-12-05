@@ -369,6 +369,28 @@
         },
         {
           "if": {
+            "required": [
+              "runtime_tier"
+            ],
+            "properties": {
+              "runtime_tier": {
+                "const": "sidecar"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "sidecar_entries"
+            ],
+            "properties": {
+              "sidecar_entries": {
+                "minProperties": 1
+              }
+            }
+          }
+        },
+        {
+          "if": {
             "not": {
               "required": [
                 "runtime_tier"

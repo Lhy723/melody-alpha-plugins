@@ -603,6 +603,17 @@ def check_entry(entry: Any, where: str, report: Report) -> None:
                 "`sidecar_entries` 仅允许在 `runtime_tier` 为 `sidecar` 时声明",
             )
 
+    if entry.get("runtime_tier") == "sidecar":
+        # 宿主在平台键未命中时回退启动 manifest.entry；索引必须把每个可能启动的
+        # 原生入口写进 sidecar_entries，否则提权审批会漏掉真实的启动路径。
+        sidecar_entries = entry.get("sidecar_entries")
+        if not isinstance(sidecar_entries, dict) or not sidecar_entries:
+            report.error(
+                f"{where}.sidecar_entries",
+                "`runtime_tier` 为 `sidecar` 时必须声明非空的 `sidecar_entries`"
+                "（宿主会在平台键未命中时回退启动 `entry`，它必须经过索引声明与审批）",
+            )
+
     if "icon_url" in entry:
         check_marketplace_url(entry["icon_url"], "icon_url", f"{where}.icon_url", report)
 

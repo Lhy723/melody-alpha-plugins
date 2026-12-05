@@ -940,7 +940,12 @@ def inspect_package(
                     f"sidecar 入口路径非法：`{manifest_entry}`（必须是包内安全相对路径）"
                 )
             check_package_file(f"{prefix}{manifest_entry}", "sidecar 回退入口文件")
-            if sidecar_entries and manifest_entry not in set(sidecar_entries.values()):
+            if not sidecar_entries:
+                raise VerificationError(
+                    "sidecar 插件必须在 plugin.toml 与 index.json 声明非空的 "
+                    "sidecar_entries（宿主会回退启动 entry，它必须经过索引声明与审批）"
+                )
+            if manifest_entry not in set(sidecar_entries.values()):
                 raise VerificationError(
                     "sidecar 的 entry 未列入 sidecar_entries（宿主在无平台键时会启动它，"
                     f"却从未经过索引声明与审批）：`{manifest_entry}`"

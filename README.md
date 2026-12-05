@@ -106,7 +106,7 @@ worker = "bin/worker"
 "linux-x86_64" = "bin/worker-linux-x86_64"
 ```
 
-`entry` 是**回退入口**：宿主在当前平台没有对应 `<os>-<arch>` 键时启动它。因此只要声明了 `[sidecar_entries]`，`entry` 必须同时出现在其中某个值里（上例的 `bin/worker`），且该文件必须真实存在于包内 —— 否则宿主会在一个从未被索引声明、也从未经过审批的路径上运行原生代码。校验脚本、打包脚本与 Release 同步都会强制这条规则。
+`entry` 是**回退入口**：宿主在当前平台没有对应 `<os>-<arch>` 键时启动它。因此 Sidecar 插件必须声明非空的 `[sidecar_entries]`，且 `entry` 必须同时出现在其中某个值里（上例的 `bin/worker`），该文件也必须真实存在于包内 —— 否则宿主会在一个从未被索引声明、也从未经过审批的路径上运行原生代码。校验脚本、打包脚本与 Release 同步都会强制这条规则。
 
 > Sidecar 是原生可信进程，以当前用户身份运行，**不受 WASM 权限沙箱限制**。任何插件首次声明或从 `wasm` 升级为 `sidecar`，都必须走提权审批 PR，不能由同步机器人直推。
 
@@ -250,7 +250,7 @@ https://github.com/<owner>/<repo>/releases/download/v0.1.0/melody.notes-0.1.0.zi
 | `category` | string | 是 | 四选一：`knowledge` / `productivity` / `assistant` / `developer` |
 | `tags` | string[] | 否 | 检索标签，最多 32 个，每个 1–32 字符，不能重复；缺省为 `[]` |
 | `runtime_tier` | string | 否 | `wasm`（默认，进程内沙箱）或 `sidecar`（包内原生可信进程，需人工审批） |
-| `sidecar_entries` | object | 否 | 仅 `runtime_tier = "sidecar"` 时允许；逻辑名（`[a-z0-9_-]`，1–64 位）→ 包内安全相对路径，最多 16 项 |
+| `sidecar_entries` | object | sidecar 时必填 | 逻辑名（`[a-z0-9_-]`，1–64 位）→ 包内安全相对路径，最多 16 项；`runtime_tier = "sidecar"` 时必须非空，且 `plugin.toml` 的 `entry` 必须是其中某个值 |
 | `permissions` | object | 否 | 权限声明，见下表；缺省字段等价于 `false` / `[]` |
 | `homepage` | string | 否 | 项目主页；空字符串或 `https://...` |
 | `readme_url` | string | 否 | README 原始地址；规则与 `icon_url` 相同 |
@@ -281,7 +281,7 @@ https://github.com/<owner>/<repo>/releases/download/v0.1.0/melody.notes-0.1.0.zi
 - `id` 合法且全索引不重复；
 - `category` 必须在枚举内；
 - `permissions` 字段类型严格正确，不允许未知字段；共 11 项（9 个布尔 + 2 个数组）；
-- `runtime_tier` 只能是 `wasm` / `sidecar`；`sidecar_entries` 只能配 `sidecar`，逻辑名与包内相对路径都必须合法（拒绝绝对路径、反斜杠、冒号与 `..`）；
+- `runtime_tier` 只能是 `wasm` / `sidecar`；`sidecar_entries` 只能配 `sidecar` 且必须非空，逻辑名与包内相对路径都必须合法（拒绝绝对路径、反斜杠、冒号与 `..`）；
 - `icon_url` / `readme_url` 非空时只允许 `https://`、本机回环 `http://127.0.0.1` / `http://localhost` 或 `file://` 绝对路径；
 - `homepage` / `download_url` 非空时必须是 `https://`，后者还必须以 `.zip` 结尾；
 - `sha256` 非空时必须是 64 位小写十六进制；

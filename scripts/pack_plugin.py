@@ -547,10 +547,16 @@ def pack(args: argparse.Namespace) -> PackResult:
     permissions = build_permissions(manifest)
     if runtime_tier == "sidecar":
         sidecar_entries = resolve_sidecar_entries(manifest)
+        if not sidecar_entries:
+            raise PackError(
+                "Sidecar 插件必须声明非空的 `[sidecar_entries]`；"
+                "宿主在平台键未命中时会回退启动 `entry`，"
+                "它必须经过索引声明与提权审批"
+            )
         entry_name = resolve_sidecar_path(
             manifest.get("entry", DEFAULT_ENTRY_NAME), "`entry`"
         )
-        if sidecar_entries and entry_name not in set(sidecar_entries.values()):
+        if entry_name not in set(sidecar_entries.values()):
             raise PackError(
                 f"`entry` = `{entry_name}` 未列入 `[sidecar_entries]`；"
                 "宿主在当前平台没有对应键时会回退启动 `entry`，"

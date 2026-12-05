@@ -99,6 +99,15 @@ class PackPluginSidecarTest(unittest.TestCase):
             pack.pack(self.args(plugin_dir))
         self.assertIn("plugin.wasm", str(caught.exception))
 
+    def test_sidecar_without_sidecar_entries_is_rejected(self) -> None:
+        plugin_dir = self.make_plugin(
+            sidecar_manifest("bin/worker", {}),
+            {"bin/worker": b"#!/bin/sh\necho ok\n"},
+        )
+        with self.assertRaises(pack.PackError) as caught:
+            pack.pack(self.args(plugin_dir))
+        self.assertIn("非空", str(caught.exception))
+
     def test_wasm_pack_still_requires_flat_wasm_entry(self) -> None:
         manifest = (
             f'id = "{PLUGIN_ID}"\n'

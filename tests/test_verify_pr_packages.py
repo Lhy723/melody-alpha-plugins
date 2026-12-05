@@ -411,6 +411,23 @@ class VerifyPrPackagesTest(unittest.TestCase):
             any("回退入口" in error for error in result.errors)
         )
 
+    def test_sidecar_without_sidecar_entries_rejected(self) -> None:
+        package = make_package(
+            self.root / "sidecar-empty-map.zip",
+            manifest_entry="bin/worker",
+            entry_bytes=b"#!/bin/sh\n",
+            runtime_tier="sidecar",
+            sidecar_entries={},
+        )
+        result = self.audit(
+            entry_for(package, runtime_tier="sidecar", sidecar_entries={}),
+            mode="all",
+        )
+        self.assertFalse(result.success)
+        self.assertTrue(
+            any("非空" in error for error in result.errors)
+        )
+
     def test_sidecar_path_traversal_rejected(self) -> None:
         package = make_package(
             self.root / "sidecar-traversal.zip",
