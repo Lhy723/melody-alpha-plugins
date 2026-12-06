@@ -45,6 +45,53 @@
       "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?:\\.(0|[1-9][0-9]*))?(?:-((?:0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\\+([0-9a-zA-Z-]+(?:\\.[0-9a-zA-Z-]+)*))?$",
       "description": "最低宿主版本，允许两段或三段数字，如 0.1 / 0.1.0。"
     },
+    "marketplace_url": {
+      "type": "string",
+      "maxLength": 2048,
+      "default": "",
+      "anyOf": [
+        {
+          "const": ""
+        },
+        {
+          "pattern": "^https://[^/?#\\s]+(?:[/?#][^\\s]*)?$"
+        },
+        {
+          "pattern": "^http://(?:127\\.0\\.0\\.1|localhost)(?::[0-9]{1,5})?(?:[/?#][^\\s]*)?$"
+        },
+        {
+          "pattern": "^file:///[^\\s]+$"
+        }
+      ],
+      "description": "远程图标 / README 地址，可空；非空只允许 https://、本机回环 http://（127.0.0.1 / localhost）或 file:// 绝对路径。"
+    },
+    "sidecar_entries": {
+      "type": "object",
+      "default": {},
+      "maxProperties": 16,
+      "description": "旁路进程逻辑名到包内相对路径的映射，仅 runtime_tier = sidecar 时允许声明。",
+      "propertyNames": {
+        "minLength": 1,
+        "maxLength": 64,
+        "pattern": "^[a-z0-9](?:[a-z0-9_-]{0,62}[a-z0-9])?$"
+      },
+      "additionalProperties": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 512,
+        "allOf": [
+          {
+            "pattern": "^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$"
+          },
+          {
+            "not": {
+              "pattern": "(?:^|/)\\.\\.?(?:/|$)"
+            }
+          }
+        ],
+        "description": "包内安全相对路径：不允许绝对路径、反斜杠、冒号或 `..` 穿越。"
+      }
+    },
     "permissions": {
       "type": "object",
       "additionalProperties": false,
@@ -87,6 +134,26 @@
           "type": "boolean",
           "default": false,
           "description": "允许执行受控子进程。"
+        },
+        "pty": {
+          "type": "boolean",
+          "default": false,
+          "description": "允许申请伪终端（交互式 shell / REPL）。"
+        },
+        "background_daemon": {
+          "type": "boolean",
+          "default": false,
+          "description": "允许注册开机自启的后台守护进程。"
+        },
+        "local_server": {
+          "type": "boolean",
+          "default": false,
+          "description": "允许监听本地端口（HTTP / WebSocket 服务）。"
+        },
+        "os_automation": {
+          "type": "boolean",
+          "default": false,
+          "description": "允许通过宿主驱动系统自动化（AppleScript / 无障碍接口等）。"
         },
         "bus_invoke": {
           "type": "array",
@@ -177,6 +244,10 @@
           "pattern": "^[a-z0-9][a-z0-9-]*$",
           "description": "语义图标名，如 book-open / sparkles / puzzle / code / terminal。"
         },
+        "icon_url": {
+          "$ref": "#/$defs/marketplace_url",
+          "description": "可选远程图标地址；非空时只允许 https://、本机回环 http:// 或 file:// 绝对路径。"
+        },
         "category": {
           "type": "string",
           "enum": [
@@ -200,6 +271,18 @@
             "pattern": "\\S"
           }
         },
+        "runtime_tier": {
+          "type": "string",
+          "enum": [
+            "wasm",
+            "sidecar"
+          ],
+          "default": "wasm",
+          "description": "运行时档位。wasm 为进程内沙箱（默认）；sidecar 为包内原生可信进程，需人工审批。"
+        },
+        "sidecar_entries": {
+          "$ref": "#/$defs/sidecar_entries"
+        },
         "permissions": {
           "$ref": "#/$defs/permissions"
         },
@@ -216,6 +299,10 @@
             }
           ],
           "description": "项目主页，可空；非空必须是 https:// 地址。"
+        },
+        "readme_url": {
+          "$ref": "#/$defs/marketplace_url",
+          "description": "仓库 README 原始地址，可空；非空时只允许 https://、本机回环 http:// 或 file:// 绝对路径。"
         },
         "download_url": {
           "type": "string",
@@ -259,7 +346,66 @@
           ],
           "description": "最低宿主版本，可空，如 0.1.0。"
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "runtime_tier"
+            ],
+            "properties": {
+              "runtime_tier": {
+                "const": "wasm"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "sidecar_entries": {
+                "maxProperties": 0
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "runtime_tier"
+            ],
+            "properties": {
+              "runtime_tier": {
+                "const": "sidecar"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "sidecar_entries"
+            ],
+            "properties": {
+              "sidecar_entries": {
+                "minProperties": 1
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "not": {
+              "required": [
+                "runtime_tier"
+              ]
+            }
+          },
+          "then": {
+            "properties": {
+              "sidecar_entries": {
+                "maxProperties": 0
+              }
+            }
+          }
+        }
+      ]
     }
   }
 }

@@ -13,8 +13,11 @@ Melody Alpha 的官方插件市场索引。零后端、零构建：宿主只拉�
 ├── schema/index.schema.json       # Draft 2020-12 JSON Schema
 ├── templates/entry.example.json   # 单个条目的完整示例
 ├── scripts/validate_index.py      # 零依赖校验脚本
+├── scripts/verify_pr_packages.py  # 下载安装包并复刻宿主安全闸门
 ├── scripts/pack_plugin.py         # 零依赖打包脚本
-└── .github/workflows/validate.yml # push / PR 自动校验
+├── scripts/sync_releases.py       # Release 自动同步与提权审批分流
+├── tests/                         # 标准库 unittest
+└── .github/workflows/             # 索引校验、验包与自动同步
 ```
 
 初始化阶段 `index.json` 的 `plugins` 保持空数组，宿主拉取后会显示空市场，这是预期行为。
@@ -54,6 +57,15 @@ my-plugin/
 └── plugin.wasm
 ```
 
+默认是进程内 WASM 沙箱（`runtime_tier` 缺省为 `wasm`）。如果插件需要把重活交给包内原生进程，可改为 Sidecar 档位，此时入口由 `[sidecar_entries]` 声明，允许 `bin/` 等子目录：
+
+```
+my-plugin/
+├── plugin.toml          # runtime_tier = "sidecar"
+└── bin/
+    └── worker           # [sidecar_entries] worker = "bin/worker"
+```
+
 `plugin.toml` 最小示例：
 
 ```toml
@@ -75,20 +87,40 @@ http_domains = []
 kv = true
 notifications = false
 process_exec = false
+pty = false
+background_daemon = false
+local_server = false
+os_automation = false
 bus_invoke = []
 ```
+
+Sidecar 插件在 `plugin.toml` 顶层追加档位与平台入口（平台键约定 `<os>-<arch>`，如 `macos-aarch64`）：
+
+```toml
+runtime_tier = "sidecar"
+entry = "bin/worker"
+
+[sidecar_entries]
+worker = "bin/worker"
+"macos-aarch64" = "bin/worker-macos-aarch64"
+"linux-x86_64" = "bin/worker-linux-x86_64"
+```
+
+`entry` 是**回退入口**：宿主在当前平台没有对应 `<os>-<arch>` 键时启动它。因此 Sidecar 插件必须声明非空的 `[sidecar_entries]`，且 `entry` 必须同时出现在其中某个值里（上例的 `bin/worker`），该文件也必须真实存在于包内 —— 否则宿主会在一个从未被索引声明、也从未经过审批的路径上运行原生代码。校验脚本、打包脚本与 Release 同步都会强制这条规则。
+
+> Sidecar 是原生可信进程，以当前用户身份运行，**不受 WASM 权限沙箱限制**。任何插件首次声明或从 `wasm` 升级为 `sidecar`，都必须走提权审批 PR，不能由同步机器人直推。
 
 发布包安全约束（`scripts/pack_plugin.py` 会强制校验）：
 
 | 约束 | 限制 |
 | --- | --- |
-| 目录结构 | 只允许扁平结构（根目录直接含 `plugin.toml` + 入口 `.wasm`），或单层 `<id>/` 包装；不允许更深的子目录。`pack_plugin.py` 的输出为扁平结构 |
-| 路径 | 不允许绝对路径、`..` 路径穿越段、反斜杠、NUL / 控制字符 |
+| 目录结构 | WASM 档只允许扁平结构（根目录直接含 `plugin.toml` + 入口 `.wasm`），或单层 `<id>/` 包装；Sidecar 档允许 `bin/` 等子目录 |
+| 路径 | 不允许绝对路径、`..` 路径穿越段、反斜杠、冒号、NUL / 控制字符 |
 | 链接 | 不允许符号链接，只允许普通文件 |
 | 压缩包体积 | ≤ 32 MiB |
 | 解压后体积 | ≤ 64 MiB |
 | 文件数 | ≤ 64 |
-| 入口 | 必须是包根目录下的 `.wasm` 普通文件，不能为空 |
+| 入口 | WASM 档：包根目录下的 `.wasm` 普通文件，不能为空，且前 4 字节必须是 `\0asm`；Sidecar 档：`entry`（平台未命中时的回退入口）必须存在且列入 `[sidecar_entries]`，映射里的每个二进制都必须存在、非空、位于包内且无路径穿越 |
 
 ### 2.2 打包
 
@@ -116,6 +148,8 @@ python3 scripts/pack_plugin.py path/to/my-plugin \
 | `--description` | 覆盖市场简介（默认取 `plugin.toml` 的 `description`） |
 | `--tag` | 检索标签，可重复，如 `--tag markdown --tag 笔记` |
 | `--homepage` | 项目主页，必须是 `https://` |
+| `--icon-url` | 远程图标地址（`https://`、本机回环 `http://` 或 `file://` 绝对路径） |
+| `--readme-url` | README 原始地址（规则同上） |
 | `--download-url` | GitHub Release 中 `.zip` 的直链 |
 | `--min-host-version` | 最低宿主版本，如 `0.1.0` |
 
@@ -149,7 +183,7 @@ https://github.com/<owner>/<repo>/releases/download/v0.1.0/melody.notes-0.1.0.zi
    python3 scripts/verify_pr_packages.py --base origin/main --report-file pr-review-report.md
    ```
 
-5. 提交 PR。GitHub Actions 会先校验索引结构，再下载本次新增或修改的安装包，核对 SHA-256、ZIP 安全闸门、权限一致性与 WASM 入口；报告会写入 Actions Summary 并评论到 PR。校验不通过不会合并。
+5. 提交 PR。GitHub Actions 会先校验索引结构，再下载本次新增或修改的安装包，核对 SHA-256、ZIP 安全闸门、权限一致性与入口（WASM 档校验魔数，Sidecar 档校验声明的原生二进制）；报告会写入 Actions Summary 并评论到 PR。校验不通过不会合并。
 
 > 首次上架仍需按本节提 PR。之后插件仓库发布新 Release 时，由第六节的自动同步机器人更新 `index.json`，作者不需要每次手动改版本。
 
@@ -176,8 +210,13 @@ https://github.com/<owner>/<repo>/releases/download/v0.1.0/melody.notes-0.1.0.zi
         "kv": true,
         "notifications": false,
         "process_exec": false,
+        "pty": false,
+        "background_daemon": false,
+        "local_server": false,
+        "os_automation": false,
         "bus_invoke": []
       },
+      "runtime_tier": "wasm",
       "homepage": "https://github.com/you/my-plugin",
       "download_url": "https://github.com/you/my-plugin/releases/download/v0.1.0/melody.notes-0.1.0.zip",
       "sha256": "9f2c...64 位小写十六进制...",
@@ -207,10 +246,14 @@ https://github.com/<owner>/<repo>/releases/download/v0.1.0/melody.notes-0.1.0.zi
 | `author` | string | 是 | 作者名或 GitHub 用户名，1–64 字符 |
 | `description` | string | 是 | 一句话简介，1–200 字符，不能包含换行 |
 | `icon` | string | 是 | 语义图标名，小写字母/数字/`-`，如 `book-open` / `sparkles` / `puzzle` / `code` / `terminal` |
+| `icon_url` | string | 否 | 远程图标地址；空字符串、`https://`、本机回环 `http://127.0.0.1` / `http://localhost` 或 `file://` 绝对路径 |
 | `category` | string | 是 | 四选一：`knowledge` / `productivity` / `assistant` / `developer` |
 | `tags` | string[] | 否 | 检索标签，最多 32 个，每个 1–32 字符，不能重复；缺省为 `[]` |
+| `runtime_tier` | string | 否 | `wasm`（默认，进程内沙箱）或 `sidecar`（包内原生可信进程，需人工审批） |
+| `sidecar_entries` | object | sidecar 时必填 | 逻辑名（`[a-z0-9_-]`，1–64 位）→ 包内安全相对路径，最多 16 项；`runtime_tier = "sidecar"` 时必须非空，且 `plugin.toml` 的 `entry` 必须是其中某个值 |
 | `permissions` | object | 否 | 权限声明，见下表；缺省字段等价于 `false` / `[]` |
 | `homepage` | string | 否 | 项目主页；空字符串或 `https://...` |
+| `readme_url` | string | 否 | README 原始地址；规则与 `icon_url` 相同 |
 | `download_url` | string | 否 | Release `.zip` 直链；空字符串或 `https://...` 且以 `.zip` 结尾 |
 | `sha256` | string | 否 | 安装包 SHA-256，64 位小写十六进制；`download_url` 非空时强烈建议填写 |
 | `min_host_version` | string | 否 | 最低宿主版本；空字符串或 `0.1` / `0.1.0` 形式 |
@@ -227,13 +270,19 @@ https://github.com/<owner>/<repo>/releases/download/v0.1.0/melody.notes-0.1.0.zi
 | `kv` | boolean | `false` | 使用宿主提供的键值存储 |
 | `notifications` | boolean | `false` | 发送系统通知 |
 | `process_exec` | boolean | `false` | 执行受控子进程 |
+| `pty` | boolean | `false` | 申请伪终端（交互式 shell / REPL） |
+| `background_daemon` | boolean | `false` | 注册开机自启的后台守护进程 |
+| `local_server` | boolean | `false` | 监听本地端口（HTTP / WebSocket 服务） |
+| `os_automation` | boolean | `false` | 通过宿主驱动系统自动化（AppleScript / 无障碍接口等） |
 | `bus_invoke` | string[] | `[]` | 能力总线白名单，最多 64 项；支持 `*`、`melody.notes`、`melody.notes::notes.search`、`melody.notes::*` |
 
 ### 3.4 校验规则速查
 
 - `id` 合法且全索引不重复；
 - `category` 必须在枚举内；
-- `permissions` 字段类型严格正确，不允许未知字段；
+- `permissions` 字段类型严格正确，不允许未知字段；共 11 项（9 个布尔 + 2 个数组）；
+- `runtime_tier` 只能是 `wasm` / `sidecar`；`sidecar_entries` 只能配 `sidecar` 且必须非空，逻辑名与包内相对路径都必须合法（拒绝绝对路径、反斜杠、冒号与 `..`）；
+- `icon_url` / `readme_url` 非空时只允许 `https://`、本机回环 `http://127.0.0.1` / `http://localhost` 或 `file://` 绝对路径；
 - `homepage` / `download_url` 非空时必须是 `https://`，后者还必须以 `.zip` 结尾；
 - `sha256` 非空时必须是 64 位小写十六进制；
 - `templates/entry.example.json` 必须符合同一套单条目规范。
@@ -273,10 +322,11 @@ python3 scripts/verify_pr_packages.py --all --allow-local-url
 - **下载与摘要**：`https://` 流式下载，30 秒超时、≤ 32 MiB；实际 SHA-256 与 `index.json` 大小写不敏感比对；
 - **ZIP 安全**：条目数 ≤ 64、声明与实际解压总字节均 ≤ 64 MiB；拒绝绝对路径、`.` / `..`、空段、`\`、`:`、NUL、末尾空格、超 255 字节路径段、重复路径、符号链接与设备文件；
 - **包结构**：兼容扁平包与单层 `<id>/` 目录包，禁止夹带 `settings.json`；
-- **权限一致性**：`plugin.toml` 的 `id` / `version` 必须与索引一致，7 项权限（缺省按 `false` / `[]`）必须与索引完全一致，防止索引隐藏真实权限；
-- **入口**：`manifest.entry`（缺省 `plugin.wasm`）必须存在、非空、≤ 64 MiB，且前 4 字节为 WASM 魔数 `\x00asm`。
+- **权限一致性**：`plugin.toml` 的 `id` / `version` 必须与索引一致，11 项权限（缺省按 `false` / `[]`）必须与索引完全一致，防止索引隐藏真实权限；
+- **运行时档位**：`runtime_tier` 必须与包内清单一致；Sidecar 插件必须在索引显式声明 `runtime_tier = "sidecar"`，且 `sidecar_entries` 声明（如填写）必须与包内清单完全一致；
+- **入口**：WASM 档的 `manifest.entry`（缺省 `plugin.wasm`）必须存在、非空、≤ 64 MiB，且前 4 字节为 WASM 魔数；Sidecar 档不要求 `plugin.wasm`，但 `entry`（平台未命中时的回退入口）必须存在并列入 `[sidecar_entries]`，映射里的每个原生二进制也必须存在、非空、≤ 64 MiB，且路径位于包内、无 `..` 穿越。
 
-无论通过还是失败，都会生成中文 Markdown 报告，列出每个插件的版本变化、包体积、SHA-256、权限清单与失败原因，并高亮 `fs_write` / `process_exec` / `http_domains` 等高危权限。
+无论通过还是失败，都会生成中文 Markdown 报告，列出每个插件的版本变化、运行时档位、包体积、SHA-256、权限清单与失败原因，并高亮 `fs_write` / `process_exec` / `pty` / `background_daemon` / `local_server` / `os_automation` / `http_domains` 等高危权限与 Sidecar 档位。
 
 ### 4.3 运行测试
 
@@ -324,18 +374,20 @@ python3 -m unittest discover -s tests -v
 1. 从条目的 `homepage`（或 `download_url`）解析 GitHub `<owner>/<repo>`，非 GitHub 仓库跳过并记录原因；
 2. `GET /repos/<owner>/<repo>/releases/latest`，自动忽略 draft / prerelease；存在 `GITHUB_TOKEN` 时附带 `Authorization: Bearer` 避免匿名限流；
 3. 去掉 `tag_name` 的 `v` 前缀，按语义化版本与当前 `version` 比较，只有严格更高才继续；
-4. 优先匹配 `<id>-<version>.zip`，否则取唯一的 `.zip` 资产；下载后复用 `verify_pr_packages.py` 的 32 MiB / 30 秒 / 64 条目 / 64 MiB / Zip-Slip / 符号链接 / `settings.json` / WASM 魔数 / 清单校验；
-5. 用 `tomllib` 解析包内 `plugin.toml`，比较新旧 7 项权限：
-   - 权限不变或收窄 → `safe_updates`；
-   - 任意布尔权限 `false → true`，或 `http_domains` / `bus_invoke` 新增条目 → `permission_review_updates`；
+4. 优先匹配 `<id>-<version>.zip`，否则取唯一的 `.zip` 资产；下载后复用 `verify_pr_packages.py` 的 32 MiB / 30 秒 / 64 条目 / 64 MiB / Zip-Slip / 符号链接 / `settings.json` / 清单校验，WASM 档额外校验 WASM 魔数，Sidecar 档校验声明的原生二进制入口；
+5. 用 `tomllib` 解析包内 `plugin.toml`，比较新旧 11 项权限与运行时档位：
+   - 权限不变或收窄、且档位未升级 → `safe_updates`；
+   - 任意布尔权限 `false → true`（含 `pty` / `background_daemon` / `local_server` / `os_automation`），或 `http_domains` / `bus_invoke` 新增条目 → `permission_review_updates`；
+   - 首次声明为 `sidecar`，或从 `wasm` 升级为 `sidecar` → **强制** `permission_review_updates`，即使权限完全没变，也要人工审批原生可信进程；
 6. 输出结构化 JSON 与 Markdown 报告；写回时先用 `scripts/validate_index.py` 校验临时文件，通过后再原子替换 `index.json`。
 
 ### 分流规则
 
 | 类型 | 行为 |
 | --- | --- |
-| 安全更新（权限未扩大） | 配置了 `SYNC_BOT_TOKEN`（具备规则集绕过权限）时直推 `main`；否则创建或更新固定分支 `bot/sync-safe-updates` 的 PR，标题注明「权限未变化，已通过安全体检」 |
+| 安全更新（权限未扩大、档位未升级） | 配置了 `SYNC_BOT_TOKEN`（具备规则集绕过权限）时直推 `main`；否则创建或更新固定分支 `bot/sync-safe-updates` 的 PR，标题注明「权限未变化，已通过安全体检」 |
 | 提权更新（权限扩大） | **任何情况下都禁止直推 `main`**；每个插件创建或更新独立分支 `bot/sync-perm-<id>` 的 PR，正文用表格列出旧权限 vs 新权限并高亮新增高危权限，等待仓库 Owner 人工 Approve |
+| Sidecar 提权（首次声明或 wasm → sidecar） | **任何情况下都禁止直推 `main`**；即便权限未变也进入 `permission_review_updates`，PR 标题注明「Sidecar 原生进程提权」，正文醒目标注「原生可信进程（Sidecar），不受 WASM 权限沙箱限制，需人工审批」 |
 | 单插件失败 | 只写入 `errors` 报告，不阻断同批次其他插件 |
 
 注入 `SYNC_BOT_TOKEN` 后可以实现「作者发 Release，维护者零操作」的安全更新；没有 token 时默认 `GITHUB_TOKEN` 受 `protect-main` ruleset 限制，会走 PR 流程，不会硬推失败。
@@ -374,6 +426,8 @@ python3 scripts/sync_releases.py --plugin-id melody.notes --apply-plugin melody.
 
 - 宿主当前支持 `schema_version = 1`；更高的版本会拒绝解析，缺省则按当前版本处理。
 - 索引是不可信输入：宿主会丢弃 `id` 非法的条目，并按 `id` 去重（保留首个）。
-- `permissions` 与宿主 `PermissionSpec` 同构，市场卡片与已安装卡片共用同一套权限徽章。
+- `permissions` 与宿主 `PermissionSpec` 同构（V3 共 11 项），市场卡片与已安装卡片共用同一套权限徽章。
+- `runtime_tier` / `sidecar_entries` 与宿主 `RuntimeTier` / `PluginManifest::sidecar_entries` 对齐；Sidecar 原生进程不在 WASM 沙箱内，索引必须显式声明，且只能经人工审批上架或升级。
+- `icon_url` / `readme_url` 只是展示增强：宿主对非法地址会回退语义图标或忽略 README 地址，本仓库在 CI 阶段直接拒绝非法值。
 - 索引拉取超时 8 秒、响应体上限 2 MiB；`index.json` 应保持精简，胖数据放在 Release 资产里。
 - 未上架任何插件时，宿主会展示空市场，不会伪造可下载数据。

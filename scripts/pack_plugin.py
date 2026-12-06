@@ -2,17 +2,20 @@
 # -*- coding: utf-8 -*-
 """把 Melody Alpha 插件目录打包成符合市场安全约束的 .zip。
 
-只依赖 Python 3 标准库。输入目录必须直接包含 `plugin.toml` 与入口 `.wasm`
-（扁平结构），输出 `<id>-<version>.zip`、64 位小写 sha256，以及可直接贴入
-`index.json` 的 JSON 条目。
+只依赖 Python 3 标准库。WASM 档输入目录必须直接包含 `plugin.toml` 与入口
+`.wasm`（扁平结构）；Sidecar 档允许 `bin/` 等子目录，入口由
+`[sidecar_entries]` 声明。输出 `<id>-<version>.zip`、64 位小写 sha256，
+以及可直接贴入 `index.json` 的 JSON 条目。
 
 用法：
     python3 scripts/pack_plugin.py path/to/plugin --author your-name
 
 安全约束（与市场协议一致）：
-- 包内只允许扁平结构，不允许子目录、符号链接、绝对路径、`..` 或反斜杠；
+- WASM 档只允许扁平结构；Sidecar 档允许包内子目录；
+- 不允许符号链接、绝对路径、`..`、反斜杠或冒号；
 - 压缩包 ≤ 32 MiB，解压后 ≤ 64 MiB，文件数 ≤ 64；
-- 入口文件必须是包根目录下的 `.wasm` 普通文件。
+- WASM 档入口必须是根目录下的 `.wasm` 普通文件；Sidecar 档的
+  `entry` 与 `[sidecar_entries]` 二进制必须存在、非空且在包内。
 """
 
 from __future__ import annotations
@@ -38,17 +41,25 @@ except ModuleNotFoundError:  # pragma: no cover - 旧版 Python 的兜底
 try:
     from validate_index import (
         CATEGORIES,
+        MAX_SIDECAR_ENTRIES,
         PERMISSION_KEYS,
+        RUNTIME_TIERS,
         Report,
         check_entry,
+        is_safe_relative_path,
+        is_valid_sidecar_key,
     )
 except ImportError:  # 支持 `python3 -m scripts.pack_plugin`
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from validate_index import (
         CATEGORIES,
+        MAX_SIDECAR_ENTRIES,
         PERMISSION_KEYS,
+        RUNTIME_TIERS,
         Report,
         check_entry,
+        is_safe_relative_path,
+        is_valid_sidecar_key,
     )
 
 MAX_ZIP_BYTES = 32 * 1024 * 1024
@@ -175,6 +186,10 @@ def build_permissions(manifest: dict[str, Any]) -> dict[str, Any]:
         "kv": raw.get("kv", False),
         "notifications": raw.get("notifications", False),
         "process_exec": raw.get("process_exec", False),
+        "pty": raw.get("pty", False),
+        "background_daemon": raw.get("background_daemon", False),
+        "local_server": raw.get("local_server", False),
+        "os_automation": raw.get("os_automation", False),
         "bus_invoke": raw.get("bus_invoke", []),
     }
 
@@ -237,6 +252,45 @@ def resolve_entry_name(manifest: dict[str, Any]) -> str:
     return entry
 
 
+def resolve_runtime_tier(manifest: dict[str, Any]) -> str:
+    tier = manifest.get("runtime_tier", "wasm")
+    if not isinstance(tier, str) or tier not in RUNTIME_TIERS:
+        raise PackError("`plugin.toml` 的 `runtime_tier` 只能是 `wasm` 或 `sidecar`")
+    return tier
+
+
+def resolve_sidecar_path(path: Any, field: str) -> str:
+    if not isinstance(path, str) or not path:
+        raise PackError(f"{field} 必须是非空字符串路径")
+    if not is_safe_relative_path(path):
+        raise PackError(
+            f"{field} 不是包内安全相对路径：`{path}`"
+            "（不允许绝对路径、反斜杠、冒号或 `..` 穿越）"
+        )
+    return path
+
+
+def resolve_sidecar_entries(manifest: dict[str, Any]) -> dict[str, str]:
+    raw = manifest.get("sidecar_entries", {})
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise PackError("`plugin.toml` 的 `[sidecar_entries]` 必须是表（table）")
+    if len(raw) > MAX_SIDECAR_ENTRIES:
+        raise PackError(
+            f"`sidecar_entries` 最多 {MAX_SIDECAR_ENTRIES} 项（当前 {len(raw)}）"
+        )
+    entries: dict[str, str] = {}
+    for key, path in raw.items():
+        if not isinstance(key, str) or not is_valid_sidecar_key(key):
+            raise PackError(
+                f"`sidecar_entries` 逻辑名非法：`{key}`"
+                "（只允许小写字母/数字/`-`/`_`，首尾不能是 `-` / `_`）"
+            )
+        entries[key] = resolve_sidecar_path(path, f"`sidecar_entries.{key}`")
+    return entries
+
+
 def collect_root_files(package_root: Path, warnings: list[str]) -> list[Path]:
     """收集根目录下的普通文件，并强制扁平结构。"""
     files: list[Path] = []
@@ -267,29 +321,69 @@ def collect_root_files(package_root: Path, warnings: list[str]) -> list[Path]:
     return files
 
 
+def collect_package_files(
+    package_root: Path, warnings: list[str], *, allow_nested: bool
+) -> list[Path]:
+    """收集待打包文件；WASM 档强制扁平，Sidecar 档允许 `bin/` 等子目录。"""
+    if not allow_nested:
+        return collect_root_files(package_root, warnings)
+
+    files: list[Path] = []
+    try:
+        walker = os.walk(package_root)
+        for dirpath, dirnames, filenames in walker:
+            current = Path(dirpath)
+            dirnames.sort()
+            for name in dirnames:
+                if (current / name).is_symlink():
+                    raise PackError(
+                        "不允许符号链接："
+                        f"`{(current / name).relative_to(package_root).as_posix()}`"
+                    )
+            for name in sorted(filenames):
+                path = current / name
+                relative = path.relative_to(package_root).as_posix()
+                check_archive_name(relative)
+                if path.is_symlink():
+                    raise PackError(f"不允许符号链接：`{relative}`")
+                if not path.is_file():
+                    raise PackError(f"只允许普通文件：`{relative}`")
+                if name == ".DS_Store":
+                    warnings.append(f"已跳过 macOS 垃圾文件：`{relative}`")
+                    continue
+                files.append(Path(relative))
+    except OSError as exc:
+        raise PackError(f"读取插件目录失败：{exc}") from exc
+
+    files.sort(key=lambda path: path.as_posix())
+    return files
+
+
 def check_package_files(
     package_root: Path,
     files: list[Path],
     manifest_name: str,
-    entry_name: str,
+    required_entries: list[str],
 ) -> int:
-    if manifest_name not in {path.name for path in files}:
+    names = {path.as_posix() for path in files}
+    if manifest_name not in names:
         raise PackError("插件目录缺少 `plugin.toml`")
-    names = {path.name for path in files}
-    if entry_name not in names:
-        raise PackError(f"插件目录缺少入口文件 `{entry_name}`")
 
     if len(files) > MAX_FILES:
         raise PackError(f"包内文件数 {len(files)} 超过上限 {MAX_FILES}")
 
-    entry_path = package_root / entry_name
-    entry_size = entry_path.stat().st_size
-    if entry_size == 0:
-        raise PackError(f"入口文件 `{entry_name}` 是空文件")
-    if entry_size > MAX_ENTRY_BYTES:
-        raise PackError(
-            f"入口文件 `{entry_name}` 过大（{entry_size} 字节，上限 {MAX_ENTRY_BYTES}）"
-        )
+    for entry_name in dict.fromkeys(required_entries):
+        if entry_name not in names:
+            raise PackError(f"插件目录缺少入口文件 `{entry_name}`")
+        entry_path = package_root / entry_name
+        entry_size = entry_path.stat().st_size
+        if entry_size == 0:
+            raise PackError(f"入口文件 `{entry_name}` 是空文件")
+        if entry_size > MAX_ENTRY_BYTES:
+            raise PackError(
+                f"入口文件 `{entry_name}` 过大"
+                f"（{entry_size} 字节，上限 {MAX_ENTRY_BYTES}）"
+            )
 
     total = 0
     for relative in files:
@@ -392,13 +486,15 @@ def make_entry(
     permissions: dict[str, Any],
     author: str,
     sha256: str,
+    runtime_tier: str,
+    sidecar_entries: dict[str, str],
 ) -> dict[str, Any]:
     description = (
         args.description
         if args.description is not None
         else manifest.get("description", "")
     )
-    return {
+    entry: dict[str, Any] = {
         "id": manifest.get("id", ""),
         "name": manifest.get("name", ""),
         "version": manifest.get("version", "0.1.0"),
@@ -407,12 +503,20 @@ def make_entry(
         "icon": resolve_icon(manifest, args.icon),
         "category": args.category,
         "tags": list(args.tags),
+        "runtime_tier": runtime_tier,
         "permissions": permissions,
         "homepage": args.homepage,
         "download_url": args.download_url,
         "sha256": sha256,
         "min_host_version": args.min_host_version,
     }
+    if sidecar_entries:
+        entry["sidecar_entries"] = dict(sidecar_entries)
+    if getattr(args, "icon_url", ""):
+        entry["icon_url"] = args.icon_url
+    if getattr(args, "readme_url", ""):
+        entry["readme_url"] = args.readme_url
+    return entry
 
 
 def validate_entry_or_raise(entry: dict[str, Any]) -> Report:
@@ -439,8 +543,30 @@ def pack(args: argparse.Namespace) -> PackResult:
 
     manifest_path = package_root / "plugin.toml"
     manifest = load_manifest(manifest_path)
-    entry_name = resolve_entry_name(manifest)
+    runtime_tier = resolve_runtime_tier(manifest)
     permissions = build_permissions(manifest)
+    if runtime_tier == "sidecar":
+        sidecar_entries = resolve_sidecar_entries(manifest)
+        if not sidecar_entries:
+            raise PackError(
+                "Sidecar 插件必须声明非空的 `[sidecar_entries]`；"
+                "宿主在平台键未命中时会回退启动 `entry`，"
+                "它必须经过索引声明与提权审批"
+            )
+        entry_name = resolve_sidecar_path(
+            manifest.get("entry", DEFAULT_ENTRY_NAME), "`entry`"
+        )
+        if entry_name not in set(sidecar_entries.values()):
+            raise PackError(
+                f"`entry` = `{entry_name}` 未列入 `[sidecar_entries]`；"
+                "宿主在当前平台没有对应键时会回退启动 `entry`，"
+                "它必须同时出现在 sidecar_entries 中才经过索引声明与审批"
+            )
+        required_entries = [entry_name, *sidecar_entries.values()]
+    else:
+        sidecar_entries = {}
+        entry_name = resolve_entry_name(manifest)
+        required_entries = [entry_name]
     author = args.author if args.author is not None else default_author()
     if not author:
         author = "unknown"
@@ -452,17 +578,28 @@ def pack(args: argparse.Namespace) -> PackResult:
         )
 
     # 先用占位 sha256 做一次完整预检，避免做完压缩才发现元数据不合法。
-    preflight_entry = make_entry(manifest, args, permissions, author, "0" * 64)
+    preflight_entry = make_entry(
+        manifest,
+        args,
+        permissions,
+        author,
+        "0" * 64,
+        runtime_tier,
+        sidecar_entries,
+    )
     validate_entry_or_raise(preflight_entry)
 
-    files = collect_root_files(package_root, warnings)
-    uncompressed_size = check_package_files(
-        package_root, files, manifest_path.name, entry_name
+    files = collect_package_files(
+        package_root, warnings, allow_nested=runtime_tier == "sidecar"
     )
-    check_wasm_magic(package_root / entry_name, warnings)
+    uncompressed_size = check_package_files(
+        package_root, files, manifest_path.name, required_entries
+    )
+    if runtime_tier == "wasm":
+        check_wasm_magic(package_root / entry_name, warnings)
 
     if len(files) < 2:
-        raise PackError("插件目录至少需要 plugin.toml 与入口 .wasm 两个文件")
+        raise PackError("插件目录至少需要 plugin.toml 与入口文件两个文件")
 
     try:
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -476,7 +613,15 @@ def pack(args: argparse.Namespace) -> PackResult:
     )
     digest = sha256_file(zip_path)
 
-    final_entry = make_entry(manifest, args, permissions, author, digest)
+    final_entry = make_entry(
+        manifest,
+        args,
+        permissions,
+        author,
+        digest,
+        runtime_tier,
+        sidecar_entries,
+    )
     report = validate_entry_or_raise(final_entry)
     warnings.extend(report.warnings)
 
@@ -491,18 +636,13 @@ def pack(args: argparse.Namespace) -> PackResult:
     )
 
 
-def main(argv: list[str] | None = None) -> int:
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8")
-    if hasattr(sys.stderr, "reconfigure"):
-        sys.stderr.reconfigure(encoding="utf-8")
-
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="把 Melody Alpha 插件目录打包成符合市场规范的 .zip。"
     )
     parser.add_argument(
         "plugin_dir",
-        help="包含 plugin.toml 与入口 .wasm 的插件目录（扁平结构）",
+        help="插件目录：WASM 档为扁平结构，Sidecar 档允许 bin/ 等子目录",
     )
     parser.add_argument(
         "-o", "--output-dir", default="dist", help="输出目录（默认 dist）"
@@ -537,6 +677,16 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--homepage", default="", help="项目主页 https://...")
     parser.add_argument(
+        "--icon-url",
+        default="",
+        help="远程图标地址（https:// 或本机回环 http:// / file:// 绝对路径）",
+    )
+    parser.add_argument(
+        "--readme-url",
+        default="",
+        help="README 原始地址（https:// 或本机回环 http:// / file:// 绝对路径）",
+    )
+    parser.add_argument(
         "--download-url",
         default="",
         help="GitHub Release 中 .zip 的直链 https://...",
@@ -544,6 +694,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--min-host-version", default="", help="最低宿主版本，如 0.1.0"
     )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8")
+
+    parser = build_parser()
     args = parser.parse_args(argv)
 
     try:

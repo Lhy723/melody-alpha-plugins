@@ -32,6 +32,10 @@ def default_permissions(**overrides):
         "kv": False,
         "notifications": False,
         "process_exec": False,
+        "pty": False,
+        "background_daemon": False,
+        "local_server": False,
+        "os_automation": False,
         "bus_invoke": [],
     }
     permissions.update(overrides)
@@ -42,6 +46,10 @@ def plugin_toml(
     plugin_id: str,
     version: str,
     permissions: dict | None = None,
+    *,
+    entry: str = "plugin.wasm",
+    runtime_tier: str | None = None,
+    sidecar_entries: dict[str, str] | None = None,
 ) -> bytes:
     permissions = default_permissions() if permissions is None else permissions
     lines = [
@@ -49,15 +57,24 @@ def plugin_toml(
         'name = "测试插件"',
         f'version = "{version}"',
         'description = "用于自动同步测试的插件"',
-        'entry = "plugin.wasm"',
-        "",
-        "[navigation]",
-        'icon = "sparkles"',
-        'label = "测试"',
-        "order = 100",
-        "",
-        "[permissions]",
+        f'entry = "{entry}"',
     ]
+    if runtime_tier is not None:
+        lines.append(f'runtime_tier = "{runtime_tier}"')
+    lines.extend(
+        [
+            "",
+            "[navigation]",
+            'icon = "sparkles"',
+            'label = "测试"',
+            "order = 100",
+        ]
+    )
+    if sidecar_entries:
+        lines.extend(["", "[sidecar_entries]"])
+        for key, path in sidecar_entries.items():
+            lines.append(f'"{key}" = "{path}"')
+    lines.extend(["", "[permissions]"])
     for key in (
         "fs_read",
         "fs_write",
@@ -65,6 +82,10 @@ def plugin_toml(
         "kv",
         "notifications",
         "process_exec",
+        "pty",
+        "background_daemon",
+        "local_server",
+        "os_automation",
         "bus_invoke",
     ):
         value = permissions.get(
@@ -80,12 +101,22 @@ def make_package(
     version: str,
     permissions: dict | None = None,
     *,
+    entry: str = "plugin.wasm",
     entry_bytes: bytes = WASM,
+    runtime_tier: str | None = None,
+    sidecar_entries: dict[str, str] | None = None,
     extra: dict[str, bytes] | None = None,
 ) -> Path:
     files = {
-        "plugin.toml": plugin_toml(plugin_id, version, permissions),
-        "plugin.wasm": entry_bytes,
+        "plugin.toml": plugin_toml(
+            plugin_id,
+            version,
+            permissions,
+            entry=entry,
+            runtime_tier=runtime_tier,
+            sidecar_entries=sidecar_entries,
+        ),
+        entry: entry_bytes,
     }
     if extra:
         files.update(extra)
@@ -102,9 +133,12 @@ def make_entry(
     version: str = "0.1.0",
     permissions: dict | None = None,
     repo: str | None = None,
+    *,
+    runtime_tier: str | None = None,
+    sidecar_entries: dict[str, str] | None = None,
 ) -> dict:
     repo = repo or f"acme/{plugin_id.replace('.', '-')}"
-    return {
+    entry = {
         "id": plugin_id,
         "name": "测试插件",
         "version": version,
@@ -124,6 +158,11 @@ def make_entry(
         "sha256": "0" * 64,
         "min_host_version": "0.1.0",
     }
+    if runtime_tier is not None:
+        entry["runtime_tier"] = runtime_tier
+    if sidecar_entries:
+        entry["sidecar_entries"] = dict(sidecar_entries)
+    return entry
 
 
 def make_release(
@@ -229,6 +268,12 @@ class SyncReleasesTest(unittest.TestCase):
         repo: str | None = None,
         entry_bytes: bytes = WASM,
         new_version: str = "0.2.0",
+        entry: str = "plugin.wasm",
+        old_runtime_tier: str | None = None,
+        new_runtime_tier: str | None = None,
+        old_sidecar_entries: dict[str, str] | None = None,
+        new_sidecar_entries: dict[str, str] | None = None,
+        extra: dict[str, bytes] | None = None,
     ):
         repo = repo or f"acme/{plugin_id.replace('.', '-')}"
         package = make_package(
@@ -236,14 +281,23 @@ class SyncReleasesTest(unittest.TestCase):
             plugin_id,
             new_version,
             new_permissions,
+            entry=entry,
             entry_bytes=entry_bytes,
+            runtime_tier=new_runtime_tier,
+            sidecar_entries=new_sidecar_entries,
+            extra=extra,
         )
-        entry = make_entry(
-            plugin_id, "0.1.0", old_permissions, repo=repo
+        entry_data = make_entry(
+            plugin_id,
+            "0.1.0",
+            old_permissions,
+            repo=repo,
+            runtime_tier=old_runtime_tier,
+            sidecar_entries=old_sidecar_entries,
         )
         release = make_release(plugin_id, new_version, repo)
         asset_url = release["assets"][0]["browser_download_url"]
-        return entry, release, asset_url, package
+        return entry_data, release, asset_url, package
 
     def test_groups_and_single_plugin_isolation(self) -> None:
         good_entry, good_release, good_url, good_package = self.fixture(
@@ -363,6 +417,112 @@ class SyncReleasesTest(unittest.TestCase):
         self.assertTrue(entry["permissions"]["fs_write"])
         self.assert_valid_index(index)
 
+    def test_v3_high_risk_permissions_require_review(self) -> None:
+        new_permissions = default_permissions(
+            pty=True,
+            background_daemon=True,
+            local_server=True,
+            os_automation=True,
+        )
+        entry, release, asset_url, package = self.fixture(
+            "melody.v3", new_permissions=new_permissions, repo="acme/v3"
+        )
+        index = self.write_index([entry])
+        result = self.run_sync(
+            index, {"acme/v3": release}, {asset_url: package}
+        )
+
+        self.assertEqual(result.safe_updates, [])
+        self.assertEqual(
+            [update.id for update in result.permission_review_updates],
+            ["melody.v3"],
+        )
+        update = result.permission_review_updates[0]
+        for key in (
+            "pty",
+            "background_daemon",
+            "local_server",
+            "os_automation",
+        ):
+            self.assertTrue(update.permission_diff.added[key])
+            self.assertIn(key, update.pr_body)
+            self.assertIn(key, update.permission_diff.summary)
+
+    def test_wasm_to_sidecar_requires_permission_review(self) -> None:
+        sidecar_entries = {"worker": "bin/worker"}
+        for old_tier in (None, "wasm"):
+            with self.subTest(old_tier=old_tier):
+                plugin_id = f"melody.sidecar{old_tier or 'legacy'}"
+                entry, release, asset_url, package = self.fixture(
+                    plugin_id,
+                    repo=f"acme/{plugin_id.replace('.', '-')}",
+                    entry="bin/worker",
+                    entry_bytes=b"#!/bin/sh\necho ok\n",
+                    old_runtime_tier=old_tier,
+                    new_runtime_tier="sidecar",
+                    new_sidecar_entries=sidecar_entries,
+                )
+                index = self.write_index([entry])
+                result = self.run_sync(
+                    index,
+                    {f"acme/{plugin_id.replace('.', '-')}": release},
+                    {asset_url: package},
+                )
+
+                self.assertEqual(result.safe_updates, [])
+                self.assertEqual(
+                    [update.id for update in result.permission_review_updates],
+                    [plugin_id],
+                )
+                update = result.permission_review_updates[0]
+                self.assertTrue(update.permission_diff.sidecar_escalation)
+                self.assertIn(
+                    "原生可信进程（Sidecar），不受 WASM 权限沙箱限制，需人工审批",
+                    update.pr_body,
+                )
+                self.assertEqual(update.entry["runtime_tier"], "sidecar")
+                self.assertEqual(
+                    update.entry["sidecar_entries"], sidecar_entries
+                )
+
+                applied = sync.apply_updates(
+                    index, result.permission_review_updates
+                )
+                self.assertEqual(applied, [plugin_id])
+                data = json.loads(index.read_text(encoding="utf-8"))
+                stored = data["plugins"][0]
+                self.assertEqual(stored["runtime_tier"], "sidecar")
+                self.assertEqual(
+                    stored["sidecar_entries"], sidecar_entries
+                )
+                self.assert_valid_index(index)
+
+    def test_sidecar_entry_not_listed_is_rejected_by_sync(self) -> None:
+        entry, release, asset_url, package = self.fixture(
+            "melody.unlisted",
+            repo="acme/unlisted",
+            entry="bin/other",
+            entry_bytes=b"#!/bin/sh\necho other\n",
+            old_runtime_tier="sidecar",
+            new_runtime_tier="sidecar",
+            new_sidecar_entries={"worker": "bin/worker"},
+            extra={"bin/worker": b"#!/bin/sh\necho worker\n"},
+        )
+        index = self.write_index([entry])
+        result = self.run_sync(
+            index, {"acme/unlisted": release}, {asset_url: package}
+        )
+
+        self.assertEqual(result.safe_updates, [])
+        self.assertEqual(result.permission_review_updates, [])
+        self.assertEqual([item["id"] for item in result.errors], ["melody.unlisted"])
+        self.assertTrue(
+            any(
+                "未列入" in item["message"]
+                for item in result.errors
+            )
+        )
+
     def test_version_equal_or_lower_is_skipped(self) -> None:
         same_entry = make_entry("melody.same", "0.2.0", repo="acme/same")
         index = self.write_index([same_entry])
@@ -412,6 +572,53 @@ class SyncReleasesTest(unittest.TestCase):
         )
         self.assertTrue(bus_expanded.expanded)
         self.assertEqual(bus_expanded.added["bus_invoke"], ["melody.notes"])
+
+        v3_expanded = sync.compare_permissions(
+            default_permissions(),
+            default_permissions(
+                pty=True,
+                background_daemon=True,
+                local_server=True,
+                os_automation=True,
+            ),
+        )
+        self.assertTrue(v3_expanded.expanded)
+        for key in (
+            "pty",
+            "background_daemon",
+            "local_server",
+            "os_automation",
+        ):
+            self.assertTrue(v3_expanded.added[key])
+
+        sidecar_escalation = sync.compare_permissions(
+            default_permissions(),
+            default_permissions(),
+            old_runtime_tier="wasm",
+            new_runtime_tier="sidecar",
+            new_sidecar_entries={"worker": "bin/worker"},
+        )
+        self.assertTrue(sidecar_escalation.expanded)
+        self.assertTrue(sidecar_escalation.sidecar_escalation)
+        self.assertIn("runtime_tier", sidecar_escalation.summary)
+
+        sidecar_unchanged = sync.compare_permissions(
+            default_permissions(),
+            default_permissions(),
+            old_runtime_tier="sidecar",
+            new_runtime_tier="sidecar",
+        )
+        self.assertFalse(sidecar_unchanged.expanded)
+        self.assertFalse(sidecar_unchanged.sidecar_escalation)
+
+        sidecar_downgrade = sync.compare_permissions(
+            default_permissions(),
+            default_permissions(),
+            old_runtime_tier="sidecar",
+            new_runtime_tier="wasm",
+        )
+        self.assertFalse(sidecar_downgrade.expanded)
+        self.assertFalse(sidecar_downgrade.sidecar_escalation)
 
         narrowed_domain = sync.compare_permissions(
             default_permissions(http_domains=["a.example.com"]),

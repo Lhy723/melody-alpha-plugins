@@ -37,6 +37,7 @@ jobs:
           scripts/pack_plugin.py
           scripts/verify_pr_packages.py
           scripts/sync_releases.py
+          tests/test_pack_plugin.py
           tests/test_verify_pr_packages.py
           tests/test_sync_releases.py
 

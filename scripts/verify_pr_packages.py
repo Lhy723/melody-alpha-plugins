@@ -60,9 +60,13 @@ MAX_ZIP_ENTRIES = 64
 MAX_MANIFEST_BYTES = 256 * 1024
 MAX_ENTRY_BYTES = 64 * 1024 * 1024
 MAX_SEGMENT_BYTES = 255
+MAX_SIDECAR_ENTRIES = 16
+MAX_SIDECAR_KEY_LEN = 64
+MAX_ENTRY_PATH_LEN = 512
 DOWNLOAD_TIMEOUT = 30
 CHUNK_SIZE = 64 * 1024
 DEFAULT_ENTRY = "plugin.wasm"
+RUNTIME_TIERS = ("wasm", "sidecar")
 
 PERMISSION_BOOL_KEYS = (
     "fs_read",
@@ -70,6 +74,10 @@ PERMISSION_BOOL_KEYS = (
     "kv",
     "notifications",
     "process_exec",
+    "pty",
+    "background_daemon",
+    "local_server",
+    "os_automation",
 )
 PERMISSION_LIST_KEYS = ("http_domains", "bus_invoke")
 PERMISSION_ORDER = (
@@ -79,9 +87,24 @@ PERMISSION_ORDER = (
     "kv",
     "notifications",
     "process_exec",
+    "pty",
+    "background_daemon",
+    "local_server",
+    "os_automation",
     "bus_invoke",
 )
-HIGH_RISK_KEYS = ("fs_write", "process_exec", "http_domains")
+HIGH_RISK_KEYS = (
+    "fs_write",
+    "process_exec",
+    "pty",
+    "background_daemon",
+    "local_server",
+    "os_automation",
+    "http_domains",
+)
+
+SIDECAR_KEY_RE = re.compile(r"^[a-z0-9](?:[a-z0-9_-]{0,62}[a-z0-9])?$")
+ENTRY_PATH_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
 
 SEMVER_RE = re.compile(
     r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
@@ -112,6 +135,8 @@ class PackageFacts:
     file_count: int
     declared_bytes: int
     actual_bytes: int
+    runtime_tier: str = "wasm"
+    sidecar_entries: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -122,6 +147,7 @@ class EntryAudit:
     mode: str
     permissions: dict[str, Any] = field(default_factory=dict)
     manifest_permissions: dict[str, Any] = field(default_factory=dict)
+    runtime_tier: str = "wasm"
     package_size: int | None = None
     expected_sha256: str = ""
     actual_sha256: str = ""
@@ -204,7 +230,7 @@ def compare_semver(left: str, right: str) -> int:
 
 
 def normalize_permissions(raw: Any, source: str) -> dict[str, Any]:
-    """按宿主 PermissionSpec 归一化 7 项权限，并做严格类型检查。"""
+    """按宿主 PermissionSpec 归一化 11 项权限，并做严格类型检查。"""
     if raw is None:
         raw = {}
     if not isinstance(raw, dict):
@@ -226,6 +252,73 @@ def normalize_permissions(raw: Any, source: str) -> dict[str, Any]:
         normalized[key] = list(value)
 
     return normalized
+
+
+def is_valid_sidecar_key(key: str) -> bool:
+    """与宿主 is_valid_sidecar_key 保持一致。"""
+    return (
+        1 <= len(key) <= MAX_SIDECAR_KEY_LEN
+        and SIDECAR_KEY_RE.fullmatch(key) is not None
+    )
+
+
+def is_safe_relative_path(path: str) -> bool:
+    """与宿主 is_safe_relative_path 对齐的包内相对路径检查。"""
+    if not path or len(path) > MAX_ENTRY_PATH_LEN:
+        return False
+    if path.startswith("/") or "\\" in path or ":" in path:
+        return False
+    if any(ord(char) < 32 for char in path):
+        return False
+    if ENTRY_PATH_RE.fullmatch(path) is None:
+        return False
+    for part in path.split("/"):
+        if part in (".", ".."):
+            return False
+        if len(part.encode("utf-8")) > MAX_SEGMENT_BYTES:
+            return False
+    return True
+
+
+def normalize_runtime_tier(raw: Any, source: str) -> str:
+    """归一化运行时档位：缺省为 wasm，未知值直接拒绝。"""
+    if raw is None:
+        return "wasm"
+    if not isinstance(raw, str) or raw not in RUNTIME_TIERS:
+        raise VerificationError(
+            f"{source} 的 runtime_tier 只能是 `wasm` 或 `sidecar`"
+        )
+    return raw
+
+
+def normalize_sidecar_entries(raw: Any, source: str) -> dict[str, str]:
+    """校验旁路进程映射（逻辑名 → 包内相对路径）。"""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise VerificationError(
+            f"{source} 的 sidecar_entries 必须是对象（逻辑名 → 包内相对路径）"
+        )
+    if len(raw) > MAX_SIDECAR_ENTRIES:
+        raise VerificationError(
+            f"{source} 的 sidecar_entries 最多 {MAX_SIDECAR_ENTRIES} 项"
+        )
+    entries: dict[str, str] = {}
+    for key, path in raw.items():
+        if not isinstance(key, str) or not is_valid_sidecar_key(key):
+            raise VerificationError(
+                f"{source} 的 sidecar_entries 逻辑名非法：`{key}`"
+            )
+        if not isinstance(path, str):
+            raise VerificationError(
+                f"{source} 的 sidecar_entries.{key} 必须是字符串路径"
+            )
+        if not is_safe_relative_path(path):
+            raise VerificationError(
+                f"{source} 的 sidecar_entries.{key} 不是包内安全相对路径：`{path}`"
+            )
+        entries[key] = path
+    return entries
 
 
 def compare_permissions(
@@ -541,20 +634,14 @@ def validate_entry_name(name: Any) -> str:
 def determine_prefix(
     file_names: list[str], dir_names: list[str], plugin_id: str
 ) -> str:
-    """返回包根前缀：扁平包为 ""，单层 <id>/ 包为 "<id>/"。"""
+    """返回包根前缀：扁平包为 ""，单层 <id>/ 包为 "<id>/"。
+
+    这里只定位包根；是否允许子目录由 ``validate_layout`` 按运行时档位决定。
+    """
     if not plugin_id or "/" in plugin_id or plugin_id in (".", ".."):
         raise VerificationError(f"索引中的插件 id 不能用于包路径：`{plugin_id}`")
 
     if "plugin.toml" in file_names:
-        for name in file_names:
-            if "/" in name:
-                raise VerificationError(
-                    f"扁平包不允许子目录：`{name}`（只允许根目录直接放文件）"
-                )
-        if dir_names:
-            raise VerificationError(
-                f"扁平包不允许目录条目：`{dir_names[0]}`"
-            )
         return ""
 
     prefix = f"{plugin_id}/"
@@ -567,17 +654,46 @@ def determine_prefix(
             raise VerificationError(
                 f"单层包内的文件必须全部位于 `{prefix}` 下：`{name}`"
             )
+    for name in dir_names:
+        if name.rstrip("/") != plugin_id and not name.startswith(prefix):
+            raise VerificationError(
+                f"单层包只允许 `<id>/` 及其子目录条目：`{name}`"
+            )
+    return prefix
+
+
+def validate_layout(
+    prefix: str,
+    file_names: list[str],
+    dir_names: list[str],
+    *,
+    allow_nested: bool,
+) -> None:
+    """按档位约束包结构：WASM 档保持扁平，Sidecar 档允许 `bin/` 等子目录。"""
+    if allow_nested:
+        return
+    if prefix == "":
+        for name in file_names:
+            if "/" in name:
+                raise VerificationError(
+                    f"WASM 插件包不允许子目录：`{name}`（只允许根目录直接放文件）"
+                )
+        if dir_names:
+            raise VerificationError(
+                f"WASM 插件包不允许目录条目：`{dir_names[0]}`"
+            )
+        return
+    for name in file_names:
         remainder = name[len(prefix):]
         if "/" in remainder:
             raise VerificationError(
-                f"单层 <id>/ 包不允许更深的子目录：`{name}`"
+                f"WASM 插件包不允许更深的子目录：`{name}`"
             )
     for name in dir_names:
-        if name.rstrip("/") != plugin_id:
+        if name.rstrip("/") != prefix.rstrip("/"):
             raise VerificationError(
-                f"单层包只允许 `<id>/` 目录条目：`{name}`"
+                f"WASM 插件包不允许更深的子目录条目：`{name}`"
             )
-    return prefix
 
 
 def read_entry_chunks(
@@ -635,12 +751,17 @@ def inspect_package(
     index_permissions: dict[str, Any] | None = None,
     *,
     check_permissions: bool = True,
+    check_runtime_tier: bool = True,
 ) -> PackageFacts:
-    """执行 ZIP 安全闸门、清单一致性与 WASM 入口检查。
+    """执行 ZIP 安全闸门、清单一致性与入口检查。
+
+    WASM 档按原规则校验 `.wasm` 入口魔数；Sidecar 档改为校验
+    ``sidecar_entries`` 声明的原生二进制，不要求 ``plugin.wasm``。
 
     ``check_permissions=False`` 时只解析 ``plugin.toml`` 的权限并原样返回，
     不做「索引 vs 清单」比对；Release 自动同步用它先拿到新包真实权限，再
-    由同步脚本做新旧权限 diff。
+    由同步脚本做新旧权限 diff。``check_runtime_tier=False`` 同理用于同步
+    机器人：先取包内真实档位，再与索引条目比较。
     """
     plugin_id = entry.get("id")
     if not isinstance(plugin_id, str) or not plugin_id:
@@ -764,25 +885,86 @@ def inspect_package(
                 f"index.json=`{entry_version}`"
             )
 
-        entry_name = validate_entry_name(
-            manifest.get("entry", DEFAULT_ENTRY)
+        runtime_tier = normalize_runtime_tier(
+            manifest.get("runtime_tier", "wasm"), "plugin.toml"
         )
-        entry_path = f"{prefix}{entry_name}"
-        entry_info = info_by_name.get(entry_path)
-        if entry_info is None or entry_info.is_dir():
-            raise VerificationError(f"包内缺少入口文件 `{entry_path}`")
-        if entry_info.file_size == 0:
-            raise VerificationError(f"入口文件 `{entry_path}` 是空文件")
-        if entry_info.file_size > MAX_ENTRY_BYTES:
-            raise VerificationError(
-                f"入口文件 `{entry_path}` 超过 {MAX_ENTRY_BYTES} 字节上限"
-            )
-        magic = first_four.get(entry_path, b"")
-        if len(magic) < 4 or magic != b"\x00asm":
-            raise VerificationError(
-                f"入口文件 `{entry_path}` 前 4 字节不是 WASM 魔数 `\\x00asm`"
-            )
+        sidecar_entries = normalize_sidecar_entries(
+            manifest.get("sidecar_entries", {}), "plugin.toml"
+        )
+        validate_layout(
+            prefix,
+            file_names,
+            dir_names,
+            allow_nested=runtime_tier == "sidecar",
+        )
 
+        if check_runtime_tier:
+            index_tier = normalize_runtime_tier(
+                entry.get("runtime_tier", "wasm"), "index.json"
+            )
+            if index_tier != runtime_tier:
+                raise VerificationError(
+                    "运行时档位不一致（防止索引把原生进程伪装成 WASM）："
+                    f"plugin.toml=`{runtime_tier}` / index.json=`{index_tier}`；"
+                    "sidecar 插件必须在索引显式声明 runtime_tier = \"sidecar\""
+                )
+            declared_sidecars = normalize_sidecar_entries(
+                entry.get("sidecar_entries"), "index.json"
+            )
+            if declared_sidecars != sidecar_entries:
+                raise VerificationError(
+                    "sidecar_entries 声明不一致（防止索引隐藏原生二进制）："
+                    f"plugin.toml={json.dumps(sidecar_entries, ensure_ascii=False)} / "
+                    f"index.json={json.dumps(declared_sidecars, ensure_ascii=False)}"
+                )
+
+        def check_package_file(full_name: str, label: str) -> None:
+            info = info_by_name.get(full_name)
+            if info is None or info.is_dir():
+                raise VerificationError(f"{label} `{full_name}` 不存在")
+            if info.file_size == 0:
+                raise VerificationError(f"{label} `{full_name}` 是空文件")
+            if info.file_size > MAX_ENTRY_BYTES:
+                raise VerificationError(
+                    f"{label} `{full_name}` 超过 {MAX_ENTRY_BYTES} 字节上限"
+                )
+
+        manifest_entry = manifest.get("entry", DEFAULT_ENTRY)
+        if runtime_tier == "sidecar":
+            # 宿主的入口选择：先命中当前平台的 <os>-<arch> 键，未命中回退 manifest.entry。
+            # 因此 entry 是真实的启动路径，必须始终校验，不能只信 sidecar_entries。
+            if not isinstance(manifest_entry, str) or not is_safe_relative_path(
+                manifest_entry
+            ):
+                raise VerificationError(
+                    f"sidecar 入口路径非法：`{manifest_entry}`（必须是包内安全相对路径）"
+                )
+            check_package_file(f"{prefix}{manifest_entry}", "sidecar 回退入口文件")
+            if not sidecar_entries:
+                raise VerificationError(
+                    "sidecar 插件必须在 plugin.toml 与 index.json 声明非空的 "
+                    "sidecar_entries（宿主会回退启动 entry，它必须经过索引声明与审批）"
+                )
+            if manifest_entry not in set(sidecar_entries.values()):
+                raise VerificationError(
+                    "sidecar 的 entry 未列入 sidecar_entries（宿主在无平台键时会启动它，"
+                    f"却从未经过索引声明与审批）：`{manifest_entry}`"
+                )
+            for key, relative in sidecar_entries.items():
+                check_package_file(
+                    f"{prefix}{relative}",
+                    f"sidecar_entries.{key} 声明的入口文件",
+                )
+            entry_name = manifest_entry
+        else:
+            entry_name = validate_entry_name(manifest_entry)
+            entry_path = f"{prefix}{entry_name}"
+            check_package_file(entry_path, "入口文件")
+            magic = first_four.get(entry_path, b"")
+            if len(magic) < 4 or magic != b"\x00asm":
+                raise VerificationError(
+                    f"入口文件 `{entry_path}` 前 4 字节不是 WASM 魔数 `\\x00asm`"
+                )
         manifest_permissions = normalize_permissions(
             manifest.get("permissions", {}), "plugin.toml"
         )
@@ -802,6 +984,8 @@ def inspect_package(
             file_count=len(file_names),
             declared_bytes=declared_total,
             actual_bytes=actual_total,
+            runtime_tier=runtime_tier,
+            sidecar_entries=sidecar_entries,
         )
 
 
@@ -871,6 +1055,7 @@ def audit_entry(
         facts = inspect_package(package_path, entry, audit.permissions)
         audit.permissions = facts.permissions
         audit.manifest_permissions = facts.manifest_permissions
+        audit.runtime_tier = facts.runtime_tier
     except PermissionMismatch as exc:
         audit.manifest_permissions = exc.manifest_permissions
         audit.errors.append(str(exc))
@@ -920,6 +1105,9 @@ def high_risk_permissions(permissions: dict[str, Any]) -> list[str]:
         findings.append("fs_write=true")
     if permissions.get("process_exec"):
         findings.append("process_exec=true")
+    for key in ("pty", "background_daemon", "local_server", "os_automation"):
+        if permissions.get(key):
+            findings.append(f"{key}=true")
     domains = permissions.get("http_domains")
     if isinstance(domains, list) and domains:
         findings.append(
@@ -990,8 +1178,8 @@ def render_report(
     else:
         lines.append("## 审查结果")
         lines.append("")
-        lines.append("| 插件 | 版本 | 包体积 | SHA-256 | 权限 | 结果 |")
-        lines.append("| --- | --- | ---: | --- | --- | --- |")
+        lines.append("| 插件 | 版本 | 档位 | 包体积 | SHA-256 | 权限 | 结果 |")
+        lines.append("| --- | --- | --- | ---: | --- | --- | --- |")
         for audit in audits:
             if audit.sha256_ok is True:
                 sha_text = "✅ 匹配"
@@ -1005,6 +1193,7 @@ def render_report(
                     [
                         f"`{md_cell(audit.entry_id)}`",
                         md_cell(audit.version_note),
+                        "sidecar ⚠️" if audit.runtime_tier == "sidecar" else "wasm",
                         md_cell(format_bytes(audit.package_size)),
                         sha_text,
                         md_cell(format_permissions(audit.permissions)),
@@ -1035,6 +1224,10 @@ def render_report(
                 label = f"{item}（plugin.toml）"
                 if label not in findings:
                     findings.append(label)
+            if audit.runtime_tier == "sidecar":
+                findings.insert(
+                    0, "runtime_tier=sidecar（原生可信进程，不受 WASM 沙箱限制）"
+                )
             if findings:
                 risky.append((audit, findings))
         if risky:
